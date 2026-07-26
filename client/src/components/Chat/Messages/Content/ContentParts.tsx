@@ -12,6 +12,7 @@ import { ParallelContentRenderer, type PartWithIndex } from './ParallelContent';
 import { MessageContext, SearchContext } from '~/Providers';
 import PendingSkillCall from './Parts/PendingSkillCall';
 import { EditTextPart, EmptyText } from './Parts';
+import PendingSteers from './Parts/PendingSteers';
 import ApprovalProvider from './ApprovalContext';
 import MemoryArtifacts from './MemoryArtifacts';
 import ToolCallGroup from './ToolCallGroup';
@@ -398,6 +399,9 @@ const ContentParts = memo(function ContentParts({
           isSubmitting={effectiveIsSubmitting}
           renderPart={renderPart}
         />
+        {isLast && isSubmitting && conversationId != null && (
+          <PendingSteers conversationId={conversationId} />
+        )}
       </ApprovalProvider>
     );
   }
@@ -433,6 +437,9 @@ const ContentParts = memo(function ContentParts({
             />
           );
         })}
+        {isLast && isSubmitting && conversationId != null && (
+          <PendingSteers conversationId={conversationId} />
+        )}
       </SearchContext.Provider>
     </ApprovalProvider>
   );
