@@ -6,8 +6,28 @@ jest.mock('@librechat/agents', () => ({
 }));
 
 jest.mock('@librechat/api', () => ({
+  createContentFilter: jest.fn(() => (req, res, next) => next()),
+  inspectContent: jest.fn(() => null),
+  extractChatContent: jest.fn(() => []),
+  extractFeedbackContent: jest.fn(() => []),
+  extractStoredMessageContent: jest.fn(() => []),
+  contentFilterBlockResponse: jest.fn(),
+  getContentTraversalFragments: jest.fn((error) => error.fragments ?? []),
+  isContentTraversalLimitError: jest.fn((error) => error?.code === 'content_filter_uninspectable'),
+  isContentTraversalProtected: jest.fn(() => false),
+  assertModelBoundContent: jest.fn(),
+  isContentFilterError: jest.fn(
+    (error) =>
+      error?.code === 'content_filter_block' || error?.code === 'content_filter_uninspectable',
+  ),
+  resolveCanonicalFileReferences: jest.fn(async ({ input, filters }) => ({
+    sanitizedInput: input,
+    hydratedFiles: [],
+    hydratedFilters: filters,
+  })),
   unescapeLaTeX: jest.fn((x) => x),
   countTokens: jest.fn().mockResolvedValue(10),
+  mergeQuotedTextForCount: jest.fn((text) => text),
   sendFeedbackScore: jest.fn().mockResolvedValue(undefined),
   traceIdForMessage: jest.fn((messageId) => `trace-${messageId}`),
 }));
@@ -36,6 +56,7 @@ jest.mock('~/models', () => ({
   getConvosQueried: jest.fn(),
   searchMessages: jest.fn(),
   getMessagesByCursor: jest.fn(),
+  getFiles: jest.fn(),
 }));
 
 jest.mock('~/server/services/Artifacts/update', () => ({
@@ -67,7 +88,18 @@ jest.mock('~/server/middleware', () => {
     validateMessageReq,
     sendValidationResponse,
     prepareMessageRequestValidation,
-    configMiddleware: (req, res, next) => next(),
+    configMiddleware: (req, res, next) => {
+      req.config = {
+        filters: {
+          messages: {
+            pii: {
+              starterPatterns: [],
+            },
+          },
+        },
+      };
+      next();
+    },
   };
 });
 
@@ -81,13 +113,29 @@ jest.mock('~/db/models', () => ({
 
 describe('message route conversation ownership filters', () => {
   let app;
-  const { getMessages, saveConvo, saveMessage } = require('~/models');
+  const { getMessage, getMessages, saveConvo, saveMessage, updateMessage } = require('~/models');
+  const {
+    createContentFilter,
+    inspectContent,
+    extractChatContent,
+    extractStoredMessageContent,
+    contentFilterBlockResponse,
+    getContentTraversalFragments,
+    isContentTraversalProtected,
+    assertModelBoundContent,
+  } = require('@librechat/api');
+  const {
+    findAllArtifacts,
+    replaceArtifactContent,
+  } = require('~/server/services/Artifacts/update');
   const { prepareMessageRequestValidation } = require('~/server/middleware');
+  let storedMessageFilterOptions;
 
   const authenticatedUserId = 'user-owner-123';
 
   beforeAll(() => {
     const messagesRouter = require('../messages');
+    storedMessageFilterOptions = createContentFilter.mock.calls[0][0];
 
     app = express();
     app.use(express.json());
@@ -110,6 +158,93 @@ describe('message route conversation ownership filters', () => {
     });
   });
 
+  it('preflights opaque content from the direct stored-message request body', () => {
+    const body = { content: [{ type: 'input_file', file_data: 'opaque-data' }] };
+
+    expect(storedMessageFilterOptions.getOpaqueFileInput({ body })).toBe(body);
+    expect(storedMessageFilterOptions.getMessageRoles({ body: { role: 'system' } })).toEqual([
+      'system',
+    ]);
+  });
+
+  it.each([
+    { name: 'marked user-submitted assistant content', isUserSubmitted: true },
+    { name: 'legacy unmarked model content', isUserSubmitted: undefined },
+  ])('preserves provenance when branching $name', async ({ isUserSubmitted }) => {
+    getMessage.mockResolvedValue({
+      messageId: 'source-message',
+      conversationId: 'convo-1',
+      parentMessageId: 'parent-1',
+      isCreatedByUser: false,
+      ...(typeof isUserSubmitted === 'boolean' && { isUserSubmitted }),
+      attachments: [{ file_id: 'file-1' }],
+      userSubmittedPaths: ['/content/0/text', '/content/1/text', '/attachments/0/file_id'],
+      content: [
+        { type: 'text', text: 'Different agent content', agentId: 'agent-2' },
+        { type: 'text', text: 'Assistant content', agentId: 'agent-1' },
+      ],
+    });
+    saveMessage.mockImplementation(async (_ctx, message) => message);
+
+    const response = await request(app).post('/api/messages/branch').send({
+      messageId: 'source-message',
+      agentId: 'agent-1',
+    });
+
+    expect(response.status).toBe(201);
+    const savedMessage = saveMessage.mock.calls[0][1];
+    if (typeof isUserSubmitted === 'boolean') {
+      expect(savedMessage.isUserSubmitted).toBe(isUserSubmitted);
+    } else {
+      expect(savedMessage).not.toHaveProperty('isUserSubmitted');
+    }
+    expect(savedMessage.userSubmittedPaths).toEqual(['/attachments/0/file_id', '/content/0/text']);
+  });
+
+  it('rechecks branched user-authored content under the current policy before saving', async () => {
+    getMessage.mockResolvedValue({
+      messageId: 'source-message',
+      conversationId: 'convo-1',
+      parentMessageId: 'parent-1',
+      isCreatedByUser: false,
+      userSubmittedPaths: ['/content/0/text'],
+      content: [{ type: 'text', text: 'PRIVATE-BRANCH', agentId: 'agent-1' }],
+    });
+    const filterError = Object.assign(new Error('blocked'), {
+      code: 'content_filter_block',
+      statusCode: 400,
+      body: {
+        error: 'content_filter_block',
+        message: 'Submitted content is not allowed.',
+        source: 'message',
+        field: 'content_part',
+      },
+    });
+    assertModelBoundContent.mockImplementationOnce(() => {
+      throw filterError;
+    });
+
+    const response = await request(app).post('/api/messages/branch').send({
+      messageId: 'source-message',
+      agentId: 'agent-1',
+    });
+
+    expect(response.status).toBe(400);
+    expect(response.body).toEqual(filterError.body);
+    expect(assertModelBoundContent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        filters: expect.any(Object),
+        storedMessages: [
+          expect.objectContaining({
+            userSubmittedPaths: ['/content/0/text'],
+            content: [{ type: 'text', text: 'PRIVATE-BRANCH' }],
+          }),
+        ],
+      }),
+    );
+    expect(saveMessage).not.toHaveBeenCalled();
+  });
+
   it('should save POST messages with the validated URL conversationId', async () => {
     const urlConversationId = '11111111-1111-4111-8111-111111111111';
     const bodyConversationId = '22222222-2222-4222-8222-222222222222';
@@ -123,11 +258,15 @@ describe('message route conversation ownership filters', () => {
     saveMessage.mockResolvedValue(savedMessage);
     saveConvo.mockResolvedValue({ conversationId: urlConversationId });
 
-    const response = await request(app).post(`/api/messages/${urlConversationId}`).send({
-      messageId: savedMessage.messageId,
-      conversationId: bodyConversationId,
-      text: savedMessage.text,
-    });
+    const response = await request(app)
+      .post(`/api/messages/${urlConversationId}`)
+      .send({
+        messageId: savedMessage.messageId,
+        conversationId: bodyConversationId,
+        text: savedMessage.text,
+        isUserSubmitted: false,
+        userSubmittedPaths: ['/forged/model/output'],
+      });
 
     expect(response.status).toBe(201);
     expect(saveMessage).toHaveBeenCalledWith(
@@ -136,11 +275,13 @@ describe('message route conversation ownership filters', () => {
         messageId: savedMessage.messageId,
         conversationId: urlConversationId,
         text: savedMessage.text,
+        isUserSubmitted: true,
         user: authenticatedUserId,
       }),
       { context: 'POST /api/messages/:conversationId' },
     );
     expect(saveMessage.mock.calls[0][1].conversationId).not.toBe(bodyConversationId);
+    expect(saveMessage.mock.calls[0][1]).not.toHaveProperty('userSubmittedPaths');
     expect(saveConvo).toHaveBeenCalledWith(
       expect.objectContaining({ userId: authenticatedUserId }),
       savedMessage,
@@ -243,5 +384,343 @@ describe('message route conversation ownership filters', () => {
       { conversationId: 'convo-1', messageId: 'message-1', user: authenticatedUserId },
       '-_id -__v -user',
     );
+  });
+
+  it('should classify indexed text edits as message content parts', async () => {
+    getMessages.mockResolvedValue([
+      {
+        content: [{ type: 'text', text: 'old content' }],
+        tokenCount: 10,
+        userSubmittedPaths: ['/summary'],
+      },
+    ]);
+    updateMessage.mockResolvedValue({ messageId: 'message-1' });
+
+    const response = await request(app).put('/api/messages/convo-1/message-1').send({
+      text: 'new content',
+      index: 0,
+      model: 'test-model',
+    });
+
+    expect(response.status).toBe(200);
+    expect(extractStoredMessageContent).toHaveBeenCalledWith({
+      content: [{ text: 'new content' }],
+    });
+    expect(updateMessage).toHaveBeenCalledWith(authenticatedUserId, {
+      messageId: 'message-1',
+      content: [{ type: 'text', text: 'new content' }],
+      tokenCount: 10,
+      userSubmittedPaths: ['/summary', '/content/0/text'],
+    });
+  });
+
+  it('marks direct assistant text edits as user-submitted', async () => {
+    getMessages.mockResolvedValue([
+      {
+        isCreatedByUser: false,
+        quotes: [],
+        userSubmittedPaths: ['/content/0/text'],
+      },
+    ]);
+    updateMessage.mockResolvedValue({ messageId: 'message-1' });
+
+    const response = await request(app).put('/api/messages/convo-1/message-1').send({
+      text: 'User replacement for assistant prose',
+      model: 'test-model',
+    });
+
+    expect(response.status).toBe(200);
+    expect(updateMessage).toHaveBeenCalledWith(authenticatedUserId, {
+      messageId: 'message-1',
+      text: 'User replacement for assistant prose',
+      tokenCount: 10,
+      userSubmittedPaths: ['/content/0/text', '/text'],
+    });
+  });
+
+  it('filters indexed edits after recombining all persisted content parts', async () => {
+    const finding = {
+      detectorId: 'pii-pattern',
+      ruleId: 'assembled-secret',
+      label: 'assembled secret',
+      source: 'assembled_context',
+      field: 'assembled_context',
+    };
+    getMessages.mockResolvedValue([
+      {
+        content: [
+          { type: 'text', text: 'api-key:' },
+          { type: 'text', text: 'old value' },
+        ],
+        tokenCount: 10,
+      },
+    ]);
+    inspectContent.mockReturnValueOnce(null).mockReturnValueOnce(finding);
+    contentFilterBlockResponse.mockReturnValue({
+      error: 'content_filter_block',
+      message: 'Submitted content is blocked.',
+      source: 'assembled_context',
+      field: 'assembled_context',
+    });
+
+    const response = await request(app).put('/api/messages/convo-1/message-1').send({
+      text: 'secret',
+      index: 1,
+      model: 'test-model',
+    });
+
+    expect(response.status).toBe(400);
+    expect(extractStoredMessageContent).toHaveBeenLastCalledWith({
+      content: [
+        { type: 'text', text: 'api-key:' },
+        { type: 'text', text: 'secret' },
+      ],
+    });
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it('filters partial fragments when indexed stored-message traversal exceeds its bound', async () => {
+    const partialFragment = {
+      id: 'stored-message.content.1.nested.0',
+      path: '/content/1/output/secret',
+      text: 'PRIVATE-PARTIAL',
+      source: 'message',
+      field: 'content_part',
+      format: 'plain',
+      treatment: 'send',
+    };
+    const traversalError = Object.assign(new Error('Traversal limit exceeded'), {
+      code: 'content_filter_uninspectable',
+      statusCode: 400,
+      body: {
+        error: 'content_filter_uninspectable',
+        message: 'Submitted content could not be completely inspected before processing.',
+        source: 'message',
+        field: 'content_part',
+      },
+      fragments: [partialFragment],
+    });
+    const finding = {
+      detectorId: 'pii-pattern',
+      ruleId: 'partial-secret',
+      label: 'protected value',
+      source: 'message',
+      field: 'content_part',
+    };
+    getMessages.mockResolvedValue([
+      {
+        content: [
+          { type: 'text', text: 'old content' },
+          { type: 'text', text: 'existing output' },
+        ],
+        tokenCount: 10,
+      },
+    ]);
+    extractStoredMessageContent.mockReturnValueOnce([]).mockImplementationOnce(() => {
+      throw traversalError;
+    });
+    inspectContent.mockReturnValueOnce(null).mockReturnValueOnce(finding);
+    contentFilterBlockResponse.mockReturnValue({
+      error: 'content_filter_block',
+      message: 'Submitted content is blocked.',
+      source: 'message',
+      field: 'content_part',
+    });
+
+    const response = await request(app).put('/api/messages/convo-1/message-1').send({
+      text: 'replacement',
+      index: 0,
+      model: 'test-model',
+    });
+
+    expect(response.status).toBe(400);
+    expect(getContentTraversalFragments).toHaveBeenCalledWith(traversalError);
+    expect(inspectContent).toHaveBeenLastCalledWith([partialFragment], {
+      filters: expect.any(Object),
+    });
+    expect(isContentTraversalProtected).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it('allows indexed edits when a bounded traversal only affects unprotected scopes', async () => {
+    const traversalError = Object.assign(new Error('Traversal limit exceeded'), {
+      code: 'content_filter_uninspectable',
+      statusCode: 400,
+      body: {
+        error: 'content_filter_uninspectable',
+        message: 'Submitted content could not be completely inspected before processing.',
+        source: 'tool_argument',
+        field: 'output',
+      },
+      fragments: [],
+    });
+    getMessages.mockResolvedValue([
+      {
+        content: [
+          { type: 'text', text: 'old content' },
+          { type: 'text', text: 'existing output' },
+        ],
+        tokenCount: 10,
+      },
+    ]);
+    updateMessage.mockResolvedValue({ messageId: 'message-1' });
+    extractStoredMessageContent.mockReturnValueOnce([]).mockImplementationOnce(() => {
+      throw traversalError;
+    });
+    isContentTraversalProtected.mockReturnValueOnce(false);
+
+    const response = await request(app).put('/api/messages/convo-1/message-1').send({
+      text: 'replacement',
+      index: 0,
+      model: 'test-model',
+    });
+
+    expect(response.status).toBe(200);
+    expect(isContentTraversalProtected).toHaveBeenCalledWith({
+      error: traversalError,
+      filters: expect.any(Object),
+    });
+    expect(updateMessage).toHaveBeenCalled();
+  });
+
+  it('filters the final artifact text assembled from existing and submitted content', async () => {
+    const finding = {
+      detectorId: 'pii-pattern',
+      ruleId: 'secret',
+      label: 'protected value',
+      source: 'message',
+      field: 'content_part',
+    };
+    getMessage.mockResolvedValue({
+      conversationId: 'convo-1',
+      content: [{ type: 'text', text: 'existing artifact' }],
+      text: '',
+      userSubmittedPaths: ['/content/1/steer'],
+    });
+    findAllArtifacts.mockReturnValue([{ source: 'content', partIndex: 0 }]);
+    replaceArtifactContent.mockReturnValue('sk-secret');
+    inspectContent.mockReturnValueOnce(null).mockReturnValueOnce(finding);
+    contentFilterBlockResponse.mockReturnValue({
+      error: 'content_filter_block',
+      message: 'Submitted content is blocked.',
+      source: 'message',
+      field: 'content_part',
+    });
+
+    const response = await request(app).post('/api/messages/artifact/message-1').send({
+      index: 0,
+      original: 'existing',
+      updated: 'secret',
+    });
+
+    expect(response.status).toBe(400);
+    expect(extractStoredMessageContent).toHaveBeenLastCalledWith({
+      content: [{ text: 'sk-secret' }],
+    });
+    expect(saveMessage).not.toHaveBeenCalled();
+  });
+
+  it('returns a raw-free traversal response when artifact content cannot be fully inspected', async () => {
+    const traversalError = Object.assign(new Error('Traversal limit exceeded'), {
+      code: 'content_filter_uninspectable',
+      statusCode: 400,
+      body: {
+        error: 'content_filter_uninspectable',
+        message: 'Submitted content could not be completely inspected before processing.',
+        source: 'message',
+        field: 'content_part',
+      },
+      fragments: [],
+    });
+    getMessage.mockResolvedValue({
+      conversationId: 'convo-1',
+      content: [{ type: 'text', text: 'existing artifact' }],
+      text: '',
+    });
+    findAllArtifacts.mockReturnValue([{ source: 'content', partIndex: 0 }]);
+    replaceArtifactContent.mockReturnValue('updated artifact');
+    extractStoredMessageContent.mockReturnValueOnce([]).mockImplementationOnce(() => {
+      throw traversalError;
+    });
+    isContentTraversalProtected.mockReturnValueOnce(true);
+
+    const response = await request(app).post('/api/messages/artifact/message-1').send({
+      index: 0,
+      original: 'existing',
+      updated: 'replacement',
+    });
+
+    expect(response.status).toBe(400);
+    expect(response.body).toEqual(traversalError.body);
+    expect(response.text).not.toContain('updated artifact');
+    expect(isContentTraversalProtected).toHaveBeenCalledWith({
+      error: traversalError,
+      filters: expect.any(Object),
+    });
+    expect(saveMessage).not.toHaveBeenCalled();
+  });
+
+  it('marks successful assistant artifact edits as user-submitted', async () => {
+    getMessage.mockResolvedValue({
+      conversationId: 'convo-1',
+      content: [{ type: 'text', text: 'existing artifact' }],
+      text: '',
+      userSubmittedPaths: ['/content/1/steer'],
+    });
+    findAllArtifacts.mockReturnValue([{ source: 'content', partIndex: 0 }]);
+    replaceArtifactContent.mockReturnValue('updated artifact');
+    saveMessage.mockImplementation(async (_ctx, message) => message);
+
+    const response = await request(app).post('/api/messages/artifact/message-1').send({
+      index: 0,
+      original: 'existing',
+      updated: 'updated',
+    });
+
+    expect(response.status).toBe(200);
+    expect(saveMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: authenticatedUserId }),
+      expect.objectContaining({
+        messageId: 'message-1',
+        content: [{ type: 'text', text: 'updated artifact' }],
+        userSubmittedPaths: ['/content/1/steer', '/content/0/text'],
+      }),
+      { context: 'POST /api/messages/artifact/:messageId' },
+    );
+  });
+
+  it('filters edited text after recombining persisted user quotes', async () => {
+    const finding = {
+      detectorId: 'pii-pattern',
+      ruleId: 'assembled-secret',
+      label: 'assembled secret',
+      source: 'assembled_context',
+      field: 'assembled_context',
+    };
+    getMessages.mockResolvedValue([
+      {
+        quotes: ['api-key:'],
+        isCreatedByUser: true,
+      },
+    ]);
+    inspectContent.mockReturnValueOnce(null).mockReturnValueOnce(finding);
+    contentFilterBlockResponse.mockReturnValue({
+      error: 'content_filter_block',
+      message: 'Submitted content is blocked.',
+      source: 'assembled_context',
+      field: 'assembled_context',
+    });
+
+    const response = await request(app).put('/api/messages/convo-1/message-1').send({
+      text: 'secret',
+      model: 'test-model',
+    });
+
+    expect(response.status).toBe(400);
+    expect(extractChatContent).toHaveBeenCalledWith({
+      text: 'secret',
+      quotes: ['api-key:'],
+    });
+    expect(updateMessage).not.toHaveBeenCalled();
   });
 });

@@ -23,7 +23,7 @@ const {
   messageUserLimiter,
 } = require('~/server/middleware');
 const SteerController = require('~/server/controllers/agents/steer');
-const { saveMessage } = require('~/models');
+const { getFiles, saveMessage } = require('~/models');
 const responses = require('./responses');
 const openai = require('./openai');
 const { v1 } = require('./v1');
@@ -285,9 +285,13 @@ router.get('/chat/status/:conversationId', async (req, res) => {
 router.post('/chat/abort', configMiddleware, async (req, res) => {
   logger.debug(`[AgentStream] ========== ABORT ENDPOINT HIT ==========`);
   logger.debug(`[AgentStream] Method: ${req.method}, Path: ${req.path}`);
-  logger.debug(`[AgentStream] Body:`, req.body);
 
   const { streamId, conversationId, abortKey } = req.body;
+  logger.debug(`[AgentStream] Abort request`, {
+    conversationId,
+    hasStreamId: typeof streamId === 'string' && streamId.length > 0,
+    hasAbortKey: typeof abortKey === 'string' && abortKey.length > 0,
+  });
   const userId = req.user?.id;
 
   // streamId === conversationId, so try any of the provided IDs
@@ -391,6 +395,10 @@ router.post('/chat/abort', configMiddleware, async (req, res) => {
         unfinished: true,
         error: false,
         isCreatedByUser: false,
+        ...(Array.isArray(jobData.userSubmittedPaths) &&
+          jobData.userSubmittedPaths.length > 0 && {
+            userSubmittedPaths: jobData.userSubmittedPaths,
+          }),
         user: userId,
       };
 
@@ -456,7 +464,11 @@ router.post(
   '/chat/steer',
   configMiddleware,
   ...steerLimiters,
-  createMessageFilterPii({ getConfig: (req) => req.config?.messageFilter?.pii }),
+  createMessageFilterPii({
+    getConfig: (req) => req.config?.messageFilter?.pii,
+    getFilters: (req) => req.config?.filters,
+    getFiles,
+  }),
   moderateText,
   SteerController,
 );

@@ -5,9 +5,22 @@ import type { ToolSessionMap, CodeSessionContext } from '@librechat/agents';
 import type { CodeEnvRef } from 'librechat-data-provider';
 import type { Types } from 'mongoose';
 import type { ServerRequest } from '~/types';
+import {
+  extractFileContent,
+  extractSkillContent,
+  getBlockedUninspectableSkillFileField,
+  inspectContent,
+  UninspectableFileError,
+} from '~/protection';
+import { ContentFilterError, isContentFilterError } from '~/middleware/contentFilter';
 import { extractInvokedSkillsFromPayload } from './run';
+import { isBinaryBuffer } from '~/skills/binary';
+import { getSafeErrorMetadata } from '~/utils';
 import { SKILL_FILE_PREFIX } from './skills';
-import { logAxiosError } from '~/utils';
+
+const MAX_INSPECTABLE_SKILL_FILE_BYTES = 10 * 1024 * 1024;
+const SKILL_FILE_CONTENT_FIELDS = ['file_text'] as const;
+const FILE_CONTENT_FIELDS = ['content', 'extracted_text'] as const;
 
 export interface SkillFileRecord {
   relativePath: string;
@@ -86,6 +99,121 @@ export interface PrimeSkillFilesResult {
   }>;
 }
 
+function assertStoredSkillBodyAllowed(
+  skill: PrimeSkillFilesParams['skill'],
+  req: ServerRequest,
+): void {
+  const filters = req.config?.filters;
+  if (filters?.skills?.pii == null && filters?.files?.pii == null) {
+    return;
+  }
+  const finding = inspectContent(
+    [
+      ...extractSkillContent({ name: skill.name, body: skill.body }),
+      ...extractFileContent({
+        filename: `${SKILL_FILE_PREFIX}${skill.name}/SKILL.md`,
+        content: skill.body,
+        extractedText: skill.body,
+      }),
+    ],
+    { filters },
+  );
+  if (finding != null) {
+    throw new ContentFilterError(finding);
+  }
+}
+
+function assertStoredSkillFileAllowed(
+  file: SkillFileRecord,
+  buffer: Buffer,
+  req: ServerRequest,
+): void {
+  const filters = req.config?.filters;
+  const isBinary = isBinaryBuffer(buffer);
+  const content = isBinary ? undefined : buffer.toString('utf8');
+  const finding = inspectContent(
+    [
+      ...extractSkillContent({
+        files: [{ name: file.filename, filename: file.relativePath, content }],
+      }),
+      ...extractFileContent({
+        name: file.filename,
+        filename: file.relativePath,
+        content,
+        extractedText: content,
+      }),
+    ],
+    { filters },
+  );
+  if (finding != null) {
+    throw new ContentFilterError(finding);
+  }
+
+  if (isBinary) {
+    throwIfStoredSkillFileMustBeInspectable(req);
+  }
+}
+
+function assertStoredSkillFileNameAllowed(file: SkillFileRecord, req: ServerRequest): void {
+  const filters = req.config?.filters;
+  const finding = inspectContent(
+    [
+      ...extractSkillContent({
+        files: [{ name: file.filename, filename: file.relativePath }],
+      }),
+      ...extractFileContent({
+        name: file.filename,
+        filename: file.relativePath,
+      }),
+    ],
+    { filters },
+  );
+  if (finding != null) {
+    throw new ContentFilterError(finding);
+  }
+}
+
+function includesSelectedField(
+  fields: readonly string[] | undefined,
+  candidates: readonly string[],
+): boolean {
+  return fields == null || candidates.some((field) => fields.includes(field));
+}
+
+function shouldInspectStoredSkillFileContent(req: ServerRequest): boolean {
+  const filters = req.config?.filters;
+  const skillPii = filters?.skills?.pii;
+  const filePii = filters?.files?.pii;
+  return (
+    (skillPii != null && includesSelectedField(skillPii.fields, SKILL_FILE_CONTENT_FIELDS)) ||
+    (filePii != null && includesSelectedField(filePii.fields, FILE_CONTENT_FIELDS))
+  );
+}
+
+function throwIfStoredSkillFileMustBeInspectable(req: ServerRequest): void {
+  const blockedField = getBlockedUninspectableSkillFileField(
+    req.config?.filters,
+    FILE_CONTENT_FIELDS,
+  );
+  if (blockedField != null) {
+    throw new UninspectableFileError(blockedField);
+  }
+}
+
+async function bufferSkillFileStream(stream: NodeJS.ReadableStream): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of stream as AsyncIterable<Uint8Array | string>) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > MAX_INSPECTABLE_SKILL_FILE_BYTES) {
+      return null;
+    }
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
 /**
  * Uploads skill files to the code execution environment.
  *
@@ -109,6 +237,56 @@ export async function primeSkillFiles(
     checkIfActive,
     updateSkillFileCodeEnvIds,
   } = params;
+  const filters = req.config?.filters;
+  const inspectStoredMetadata = filters?.skills?.pii != null || filters?.files?.pii != null;
+  const inspectBundledFileContent = shouldInspectStoredSkillFileContent(req);
+  const inspectedStreams = new Map<
+    SkillFileRecord,
+    { stream: NodeJS.ReadableStream; filename: string }
+  >();
+
+  assertStoredSkillBodyAllowed(skill, req);
+
+  if (inspectStoredMetadata) {
+    for (const file of skillFiles) {
+      assertStoredSkillFileNameAllowed(file, req);
+    }
+  }
+
+  if (inspectBundledFileContent) {
+    for (const file of skillFiles) {
+      const filename = `${SKILL_FILE_PREFIX}${skill.name}/${file.relativePath}`;
+      if (file.bytes > MAX_INSPECTABLE_SKILL_FILE_BYTES) {
+        throwIfStoredSkillFileMustBeInspectable(req);
+        continue;
+      }
+      try {
+        const strategy = getStrategyFunctions(file.source);
+        if (!strategy.getDownloadStream) {
+          throwIfStoredSkillFileMustBeInspectable(req);
+          logger.warn('[primeSkillFiles] No download stream for stored skill file');
+          continue;
+        }
+        const sourceStream = await strategy.getDownloadStream(req, file.filepath);
+        const buffer = await bufferSkillFileStream(sourceStream);
+        if (buffer == null) {
+          throwIfStoredSkillFileMustBeInspectable(req);
+          continue;
+        }
+        assertStoredSkillFileAllowed(file, buffer, req);
+        inspectedStreams.set(file, {
+          stream: Readable.from(buffer),
+          filename,
+        });
+      } catch (error) {
+        if (isContentFilterError(error)) {
+          throw error;
+        }
+        throwIfStoredSkillFileMustBeInspectable(req);
+        logger.error('[primeSkillFiles] Failed to inspect bundled file before use');
+      }
+    }
+  }
 
   /* Cache-hit path: every skillFile carries a `codeEnvRef` from the
    * previous prime. Check freshness against codeapi for every distinct
@@ -184,11 +362,13 @@ export async function primeSkillFiles(
   // Bundled files from storage (parallel stream acquisition)
   const streamResults = await Promise.allSettled(
     skillFiles.map(async (file) => {
+      const inspected = inspectedStreams.get(file);
+      if (inspected != null) {
+        return inspected;
+      }
       const strategy = getStrategyFunctions(file.source);
       if (!strategy.getDownloadStream) {
-        logger.warn(
-          `[primeSkillFiles] No download stream for "${file.relativePath}" (source: ${file.source})`,
-        );
+        logger.warn('[primeSkillFiles] No download stream for stored skill file');
         return null;
       }
       const stream = await strategy.getDownloadStream(req, file.filepath);
@@ -199,7 +379,7 @@ export async function primeSkillFiles(
     if (result.status === 'fulfilled' && result.value) {
       filesToUpload.push(result.value);
     } else if (result.status === 'rejected') {
-      logger.error('[primeSkillFiles] Failed to get stream:', result.reason);
+      logger.error('[primeSkillFiles] Failed to get stream:', getSafeErrorMetadata(result.reason));
     }
   }
 
@@ -249,13 +429,10 @@ export async function primeSkillFiles(
     // files cause follow-up bash/read calls to fail at runtime with missing paths.
     const expectedCount = filesToUpload.filter((f) => !f.filename.endsWith('/SKILL.md')).length;
     if (files.length < expectedCount) {
-      const uploadedNames = new Set(result.files.map((f) => f.filename));
-      const missingNames = filesToUpload
-        .filter((f) => !f.filename.endsWith('/SKILL.md') && !uploadedNames.has(f.filename))
-        .map((f) => f.filename);
-      logger.error(
-        `[primeSkillFiles] Partial upload failure for skill "${skill.name}": ${missingNames.length} file(s) missing: ${missingNames.join(', ')}`,
-      );
+      logger.error('[primeSkillFiles] Partial upload failure', {
+        expectedCount,
+        uploadedCount: files.length,
+      });
       return null;
     }
 
@@ -301,20 +478,17 @@ export async function primeSkillFiles(
         try {
           await updateSkillFileCodeEnvIds(updates);
         } catch (err: unknown) {
-          logAxiosError({
-            message: `[primeSkillFiles] Failed to persist codeEnvRefs`,
-            error: err,
-          });
+          logger.error(
+            '[primeSkillFiles] Failed to persist codeEnvRefs',
+            getSafeErrorMetadata(err),
+          );
         }
       }
     }
 
     return { storage_session_id: result.storage_session_id, files };
   } catch (error) {
-    logAxiosError({
-      message: `[primeSkillFiles] Batch upload failed for skill "${skill.name}"`,
-      error,
-    });
+    logger.error('[primeSkillFiles] Batch upload failed', getSafeErrorMetadata(error));
     return null;
   }
 }
@@ -392,10 +566,11 @@ export async function primeInvokedSkills(
   }> = [];
   for (const r of resolveResults) {
     if (r.status === 'fulfilled' && r.value) {
+      assertStoredSkillBodyAllowed(r.value, deps.req);
       skills.set(r.value.name, r.value.body);
       resolvedSkills.push(r.value);
     } else if (r.status === 'rejected') {
-      logger.warn('[primeInvokedSkills] Skill resolution failed:', r.reason);
+      logger.warn('[primeInvokedSkills] Skill resolution failed:', getSafeErrorMetadata(r.reason));
     }
   }
 
@@ -404,6 +579,9 @@ export async function primeInvokedSkills(
   const skillsWithFiles = resolvedSkills.filter((s) => s.fileCount > 0);
 
   if (deps.codeEnvAvailable && skillsWithFiles.length > 0) {
+    const filters = deps.req.config?.filters;
+    const inspectStoredMetadata = filters?.skills?.pii != null || filters?.files?.pii != null;
+    const inspectStoredSkillFileContent = shouldInspectStoredSkillFileContent(deps.req);
     // Parallel file list lookups (R2 fix)
     const fileListResults = await Promise.all(
       skillsWithFiles.map(async (skill) => ({
@@ -412,11 +590,19 @@ export async function primeInvokedSkills(
       })),
     );
 
+    if (inspectStoredMetadata && !inspectStoredSkillFileContent) {
+      for (const { files } of fileListResults) {
+        for (const file of files) {
+          assertStoredSkillFileNameAllowed(file, deps.req);
+        }
+      }
+    }
+
     // Session freshness check: the code env natively handles mixed sessions
     // (each file carries its own session_id, fetched independently). We check
     // ALL distinct sessions for freshness. If all are active, return cached
     // references with zero re-uploads. If any expired, re-upload everything.
-    if (deps.getSessionInfo && deps.checkIfActive) {
+    if (!inspectStoredSkillFileContent && deps.getSessionInfo && deps.checkIfActive) {
       const allResolved = fileListResults.flatMap((r) =>
         r.files.map((f) => ({ skillName: r.skill.name, file: f, ref: f.codeEnvRef })),
       );
@@ -524,7 +710,13 @@ export async function primeInvokedSkills(
           });
         }
       } else if (r.status === 'rejected') {
-        logger.warn('[primeInvokedSkills] Failed to prime skill files:', r.reason);
+        if (isContentFilterError(r.reason)) {
+          throw r.reason;
+        }
+        logger.warn(
+          '[primeInvokedSkills] Failed to prime skill files:',
+          getSafeErrorMetadata(r.reason),
+        );
       }
     }
 

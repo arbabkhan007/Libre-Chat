@@ -1,69 +1,35 @@
-import { logger } from '@librechat/data-schemas';
 import type {
   NextFunction,
   RequestHandler,
   Request as ServerRequest,
   Response as ServerResponse,
 } from 'express';
-import type { MessageFilterPiiConfig } from 'librechat-data-provider';
-import { getReferencedQuotes, mergeQuotedText } from '../utils/quotes';
-
-type CompiledPattern = { id: string; label: string; pattern: RegExp };
-
-const STARTER_PATTERNS: CompiledPattern[] = [
-  { id: 'sk_prefix', label: 'sk- prefix token', pattern: /\b(sk-)[a-zA-Z0-9_-]+/g },
-  { id: 'bearer_header', label: 'Bearer token', pattern: /\b(Bearer )[^\s"']+/gi },
-  { id: 'api_key_header', label: 'api-key header', pattern: /\b(api-key:?\s+)[^\s"']+/gi },
-];
-
-const STARTER_BY_ID = new Map(STARTER_PATTERNS.map((p) => [p.id, p]));
-
-function selectStarter(ids?: string[]): CompiledPattern[] {
-  if (ids == null) {
-    return STARTER_PATTERNS;
-  }
-  const out: CompiledPattern[] = [];
-  for (const id of ids) {
-    const entry = STARTER_BY_ID.get(id);
-    if (entry != null) {
-      out.push(entry);
-    }
-  }
-  return out;
-}
-
-const COMPILE_CACHE = new WeakMap<object, CompiledPattern[]>();
-
-function compile(config: MessageFilterPiiConfig): CompiledPattern[] {
-  const cached = COMPILE_CACHE.get(config);
-  if (cached != null) {
-    return cached;
-  }
-  const starter = selectStarter(config.starterPatterns);
-  const custom: CompiledPattern[] = [];
-  for (const p of config.customPatterns ?? []) {
-    try {
-      custom.push({ id: p.id, label: p.label, pattern: new RegExp(p.regex, 'g') });
-    } catch (err) {
-      logger.warn(
-        `[messageFilter.pii] dropping invalid customPattern ${JSON.stringify(p.id)}: ${(err as Error).message}`,
-      );
-    }
-  }
-  const result = [...starter, ...custom];
-  COMPILE_CACHE.set(config, result);
-  return result;
-}
-
-function findMatch(text: string, patterns: CompiledPattern[]): CompiledPattern | null {
-  for (const p of patterns) {
-    p.pattern.lastIndex = 0;
-    if (p.pattern.test(text)) {
-      return p;
-    }
-  }
-  return null;
-}
+import type { FiltersConfig, MessageFilterPiiConfig } from 'librechat-data-provider';
+import type { TextContentFragment } from '../protection/types';
+import {
+  contentFilterUninspectableResponse,
+  getBlockedOpaqueFileField,
+  hasActiveFilePolicy,
+  resolveCanonicalFileReferences,
+  UninspectableFileError,
+  type CanonicalFileInspectionFile,
+  type GetCanonicalFilesForInspection,
+} from '../protection/files';
+import {
+  ContentTraversalLimitError,
+  getContentTraversalFragments,
+  isContentTraversalProtected,
+  isContentTraversalLimitError,
+} from '../protection/adapters/nested';
+import {
+  extractFileContent,
+  extractStoredMessageContent,
+} from '../protection/adapters/submissions';
+import { createLegacyPiiInspector, toLegacyPiiMatch } from '../protection/legacy';
+import { extractMessageContent } from '../protection/adapters/messages';
+import { extractChatContent } from '../protection/adapters/chat';
+import { contentFilterBlockResponse } from './contentFilter';
+import { inspectContent } from '../protection/runtime';
 
 export interface PiiMatch {
   id: string;
@@ -83,112 +49,109 @@ export function findPiiMatchInMessages(
   if (config == null || !Array.isArray(messages) || messages.length === 0) {
     return null;
   }
-  const patterns = compile(config);
-  if (patterns.length === 0) {
-    return null;
-  }
-  for (const msg of messages) {
-    if (msg == null) {
-      continue;
-    }
-    if (typeof msg.content === 'string') {
-      const hit = findMatch(msg.content, patterns);
-      if (hit != null) {
-        return { id: hit.id, label: hit.label };
-      }
-      continue;
-    }
-    if (Array.isArray(msg.content)) {
-      for (const part of msg.content) {
-        if (part != null && typeof part.text === 'string') {
-          const hit = findMatch(part.text, patterns);
-          if (hit != null) {
-            return { id: hit.id, label: hit.label };
-          }
-        }
-      }
-    }
-  }
-  return null;
+  const inspector = createLegacyPiiInspector(config);
+  const fragments = extractMessageContent(messages);
+  return toLegacyPiiMatch(inspector?.inspect(fragments) ?? null);
 }
 
 export interface CreateMessageFilterPiiOptions {
   getConfig: (req: ServerRequest) => MessageFilterPiiConfig | undefined;
+  getFilters?: (req: ServerRequest) => FiltersConfig | undefined;
+  getFiles?: GetCanonicalFilesForInspection;
 }
 
 export function createMessageFilterPii(options: CreateMessageFilterPiiOptions): RequestHandler {
-  return function messageFilterPii(req: ServerRequest, res: ServerResponse, next: NextFunction) {
-    const config = options.getConfig(req);
-    if (config == null) {
+  return async function messageFilterPii(
+    req: ServerRequest,
+    res: ServerResponse,
+    next: NextFunction,
+  ) {
+    const legacyPii = options.getConfig(req);
+    const filters = options.getFilters?.(req);
+    if (legacyPii == null && filters == null) {
       next();
       return;
     }
-    /**
-     * Scan the typed text, each quoted excerpt, and — crucially — the merged
-     * blockquote+text exactly as `AgentClient` sends it to the model. Quotes are
-     * normalized via `getReferencedQuotes` first (matching `BaseClient`). Scanning
-     * the merged string catches a secret split across a quote and the typed text
-     * (each clean alone) that only matches once concatenated; scanning the raw
-     * pieces keeps anchored patterns working against un-prefixed excerpts.
-     */
-    const candidates: string[] = [];
-    const text = typeof req.body?.text === 'string' ? req.body.text : '';
-    if (text.length > 0) {
-      candidates.push(text);
-    }
-    const quotes = getReferencedQuotes(req.body?.quotes);
-    if (quotes != null) {
-      candidates.push(...quotes);
-      candidates.push(mergeQuotedText(text, quotes));
-    }
-    /**
-     * The shared `/agents/chat/resume` route carries user-authored text in different
-     * fields than a typed message: an ask-user `answer`, and a tool-approval decision's
-     * `respond` text, `reject` reason, and edited tool arguments. Scan them too — else a
-     * blocked token could ride a resume payload straight back into the model/tool,
-     * bypassing the filter the typed path enforces.
-     */
-    if (typeof req.body?.answer === 'string' && req.body.answer.length > 0) {
-      candidates.push(req.body.answer);
-    }
-    if (Array.isArray(req.body?.decisions)) {
-      for (const decision of req.body.decisions) {
-        if (typeof decision?.responseText === 'string' && decision.responseText.length > 0) {
-          candidates.push(decision.responseText);
-        }
-        if (typeof decision?.reason === 'string' && decision.reason.length > 0) {
-          candidates.push(decision.reason);
-        }
-        if (decision?.editedArguments != null) {
-          try {
-            const edited = JSON.stringify(decision.editedArguments);
-            if (edited.length > 0) {
-              candidates.push(edited);
+
+    let opaqueFileInput = req.body;
+    let hydratedFiles: CanonicalFileInspectionFile[] = [];
+    if (options.getFiles != null && hasActiveFilePolicy(filters)) {
+      try {
+        const fileInspection = await resolveCanonicalFileReferences({
+          filters,
+          input: req.body,
+          user: (
+            req as ServerRequest & {
+              user?: { id?: string; tenantId?: string | null };
             }
-          } catch {
-            /* ignore unstringifiable edited args */
-          }
-        }
-      }
-    }
-    if (candidates.length === 0) {
-      next();
-      return;
-    }
-    const patterns = compile(config);
-    if (patterns.length === 0) {
-      next();
-      return;
-    }
-    for (const candidate of candidates) {
-      const match = findMatch(candidate, patterns);
-      if (match != null) {
-        res.status(400).json({
-          error: 'message_filter_pii_block',
-          message: `Message contains a ${match.label}. Remove it and try again.`,
+          ).user,
+          getFiles: options.getFiles,
         });
+        opaqueFileInput = fileInspection.sanitizedInput;
+        hydratedFiles = fileInspection.hydratedFiles;
+      } catch (error) {
+        if (error instanceof UninspectableFileError) {
+          res.status(error.statusCode).json(error.body);
+          return;
+        }
+        next(error);
         return;
       }
+    }
+
+    const uninspectableField = getBlockedOpaqueFileField(filters, opaqueFileInput);
+    if (uninspectableField != null) {
+      res.status(400).json(contentFilterUninspectableResponse(uninspectableField));
+      return;
+    }
+    const fragments: TextContentFragment[] = [];
+    const traversalErrors: ContentTraversalLimitError[] = [];
+    const collect = (extract: () => Iterable<TextContentFragment>) => {
+      try {
+        fragments.push(...extract());
+        return true;
+      } catch (error) {
+        if (!isContentTraversalLimitError(error)) {
+          next(error);
+          return false;
+        }
+        fragments.push(...getContentTraversalFragments(error));
+        traversalErrors.push(error);
+        return true;
+      }
+    };
+    if (!collect(() => extractChatContent(req.body))) {
+      return;
+    }
+    for (const file of hydratedFiles) {
+      fragments.push(...extractFileContent(file));
+    }
+    if (filters != null && !collect(() => extractStoredMessageContent(req.body))) {
+      return;
+    }
+    const finding = inspectContent(fragments, { filters, legacyPii });
+    if (finding != null) {
+      if (finding.detectorId !== 'legacy-pattern') {
+        res.status(400).json(contentFilterBlockResponse(finding));
+        return;
+      }
+      res.status(400).json({
+        error: 'message_filter_pii_block',
+        message: `Message contains a ${finding.label}. Remove it and try again.`,
+      });
+      return;
+    }
+    const protectedError = traversalErrors.find((error) =>
+      isContentTraversalProtected({
+        error,
+        filters,
+        legacyPii,
+        roles: [req.body?.role],
+      }),
+    );
+    if (protectedError != null) {
+      res.status(protectedError.statusCode).json(protectedError.body);
+      return;
     }
     next();
   };

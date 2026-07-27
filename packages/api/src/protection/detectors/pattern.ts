@@ -1,0 +1,184 @@
+import { RE2JS } from 're2js';
+import { isSafePattern } from 'redos-detector';
+import { logger } from '@librechat/data-schemas';
+import type { MessageFilterPiiConfig, FilterPiiCustomPatternConfig } from 'librechat-data-provider';
+import type { ProtectionFinding, TextContentFragment } from '../types';
+
+interface TestablePattern {
+  test(input: string): boolean;
+}
+
+interface CompiledPattern {
+  readonly id: string;
+  readonly label: string;
+  readonly pattern: TestablePattern;
+}
+
+export interface PatternContentInspector {
+  readonly active: boolean;
+  inspect(fragments: Iterable<TextContentFragment>): ProtectionFinding | null;
+}
+
+export interface PatternContentInspectorConfig {
+  readonly starterPatterns?: readonly string[];
+  readonly customPatterns?: readonly FilterPiiCustomPatternConfig[];
+}
+
+export interface PatternContentInspectorOptions {
+  readonly linearTime?: boolean;
+}
+
+const STARTER_PATTERNS: readonly CompiledPattern[] = [
+  { id: 'sk_prefix', label: 'sk- prefix token', pattern: /\b(sk-)[a-zA-Z0-9_-]+/ },
+  { id: 'bearer_header', label: 'Bearer token', pattern: /\b(Bearer )[^\s"']+/i },
+  { id: 'api_key_header', label: 'api-key header', pattern: /\b(api-key:?\s+)[^\s"']+/i },
+];
+
+const STARTER_BY_ID = new Map(STARTER_PATTERNS.map((pattern) => [pattern.id, pattern]));
+const NATIVE_INSPECTOR_CACHE = new WeakMap<object, PatternContentInspector>();
+const LINEAR_INSPECTOR_CACHE = new WeakMap<object, PatternContentInspector>();
+const LEGACY_PATTERN_MAX_INPUT_BYTES = 64 * 1024;
+const LEGACY_PATTERN_MAX_PATTERN_LENGTH = 512;
+const LEGACY_PATTERN_MAX_SCORE = 200;
+const LEGACY_PATTERN_ANALYSIS_TIMEOUT_MS = 100;
+
+/**
+ * Legacy custom patterns retain JavaScript semantics after bounded static
+ * analysis. Unsafe, unknown, or oversized cases block instead of running an
+ * unbounded backtracking match against request content.
+ */
+class ValidatedNativePattern implements TestablePattern {
+  private readonly pattern: RegExp;
+  private warnedOversized = false;
+
+  constructor(
+    regex: string,
+    private readonly id: string,
+  ) {
+    this.pattern = new RegExp(regex);
+  }
+
+  test(input: string): boolean {
+    if (Buffer.byteLength(input, 'utf8') > LEGACY_PATTERN_MAX_INPUT_BYTES) {
+      if (!this.warnedOversized) {
+        this.warnedOversized = true;
+        logger.warn(
+          `[messageFilter.pii] blocking oversized input for customPattern ${JSON.stringify(this.id)}`,
+        );
+      }
+      return true;
+    }
+    this.pattern.lastIndex = 0;
+    return this.pattern.test(input);
+  }
+}
+
+function createValidatedNativePattern(regex: string, id: string): TestablePattern {
+  if (regex.length > LEGACY_PATTERN_MAX_PATTERN_LENGTH) {
+    logger.warn(
+      `[messageFilter.pii] failing closed because customPattern ${JSON.stringify(id)} is too long`,
+    );
+    return { test: () => true };
+  }
+  const pattern = new ValidatedNativePattern(regex, id);
+  let analysis: ReturnType<typeof isSafePattern>;
+  try {
+    analysis = isSafePattern(regex, {
+      maxScore: LEGACY_PATTERN_MAX_SCORE,
+      maxSteps: 20_000,
+      timeout: LEGACY_PATTERN_ANALYSIS_TIMEOUT_MS,
+    });
+  } catch {
+    logger.warn(
+      `[messageFilter.pii] failing closed because customPattern ${JSON.stringify(id)} could not be analyzed`,
+    );
+    return { test: () => true };
+  }
+  if (analysis.safe) {
+    return pattern;
+  }
+  logger.warn(
+    `[messageFilter.pii] failing closed for unsafe customPattern ${JSON.stringify(id)} (${analysis.error ?? 'unsafe'})`,
+  );
+  return { test: () => true };
+}
+
+function selectStarter(ids?: readonly string[]): readonly CompiledPattern[] {
+  if (ids == null) {
+    return STARTER_PATTERNS;
+  }
+  const selected: CompiledPattern[] = [];
+  for (const id of ids) {
+    const pattern = STARTER_BY_ID.get(id);
+    if (pattern != null) {
+      selected.push(pattern);
+    }
+  }
+  return selected;
+}
+
+function createInspector(patterns: readonly CompiledPattern[]): PatternContentInspector {
+  return {
+    active: patterns.length > 0,
+    inspect(fragments) {
+      if (patterns.length === 0) {
+        return null;
+      }
+
+      for (const fragment of fragments) {
+        for (const pattern of patterns) {
+          if (!pattern.pattern.test(fragment.text)) {
+            continue;
+          }
+          return {
+            detectorId: 'legacy-pattern',
+            ruleId: pattern.id,
+            label: pattern.label,
+            source: fragment.source,
+            field: fragment.field,
+            provenance: fragment.provenance,
+            fragmentId: fragment.id,
+            fragmentPath: fragment.path,
+          };
+        }
+      }
+
+      return null;
+    },
+  };
+}
+
+export function createPatternContentInspector(
+  config: PatternContentInspectorConfig | MessageFilterPiiConfig,
+  options: PatternContentInspectorOptions = {},
+): PatternContentInspector {
+  const cache = options.linearTime === true ? LINEAR_INSPECTOR_CACHE : NATIVE_INSPECTOR_CACHE;
+  const cached = cache.get(config);
+  if (cached != null) {
+    return cached;
+  }
+
+  const starter = selectStarter(config.starterPatterns);
+  const custom: CompiledPattern[] = [];
+  for (const pattern of config.customPatterns ?? []) {
+    try {
+      custom.push({
+        id: pattern.id,
+        label: pattern.label,
+        pattern:
+          options.linearTime === true
+            ? RE2JS.compile(pattern.regex)
+            : createValidatedNativePattern(pattern.regex, pattern.id),
+      });
+    } catch (error) {
+      logger.warn(
+        `[messageFilter.pii] dropping invalid customPattern ${JSON.stringify(pattern.id)}: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  const compiled = [...starter, ...custom];
+  const inspector = createInspector(compiled);
+  cache.set(config, inspector);
+  return inspector;
+}

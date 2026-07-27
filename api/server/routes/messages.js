@@ -8,6 +8,18 @@ const {
   sendFeedbackScore,
   traceIdForMessage,
   mergeQuotedTextForCount,
+  inspectContent,
+  createContentFilter,
+  extractChatContent,
+  extractFeedbackContent,
+  extractStoredMessageContent,
+  contentFilterBlockResponse,
+  assertModelBoundContent,
+  getContentTraversalFragments,
+  isContentTraversalLimitError,
+  isContentTraversalProtected,
+  isContentFilterError,
+  resolveCanonicalFileReferences,
 } = require('@librechat/api');
 const { findAllArtifacts, replaceArtifactContent } = require('~/server/services/Artifacts/update');
 const {
@@ -20,6 +32,88 @@ const {
 const db = require('~/models');
 
 const router = express.Router();
+const filterStoredMessageContent = createContentFilter({
+  getFilters: (req) => req.config?.filters,
+  getMessageRoles: (req) => [req.body?.role],
+  getOpaqueFileInput: (req) => req.body,
+  getFiles: db.getFiles,
+  extract: (req) => extractStoredMessageContent(req.body),
+});
+const filterFeedbackContent = createContentFilter({
+  getFilters: (req) => req.config?.filters,
+  extract: (req) => extractFeedbackContent(req.body),
+});
+const messageMutationMiddleware = [validateMessageReq, configMiddleware];
+const storedMessageMutationMiddleware = [
+  validateMessageReq,
+  configMiddleware,
+  filterStoredMessageContent,
+];
+
+const blockFilteredMessageContent = (req, res, messageData) => {
+  const filters = req.config?.filters;
+  if (filters == null) {
+    return false;
+  }
+  let fragments;
+  let traversalError;
+  try {
+    fragments = extractStoredMessageContent(messageData);
+  } catch (error) {
+    if (!isContentTraversalLimitError(error)) {
+      throw error;
+    }
+    fragments = getContentTraversalFragments(error);
+    traversalError = error;
+  }
+  const finding = inspectContent(fragments, { filters });
+  if (finding != null) {
+    res.status(400).json(contentFilterBlockResponse(finding));
+    return true;
+  }
+  if (traversalError != null && isContentTraversalProtected({ error: traversalError, filters })) {
+    res.status(traversalError.statusCode).json(traversalError.body);
+    return true;
+  }
+  return false;
+};
+
+const blockFilteredChatContent = (req, res, chatData) => {
+  const filters = req.config?.filters;
+  if (filters == null) {
+    return false;
+  }
+  let fragments;
+  let traversalError;
+  try {
+    fragments = extractChatContent(chatData);
+  } catch (error) {
+    if (!isContentTraversalLimitError(error)) {
+      throw error;
+    }
+    fragments = getContentTraversalFragments(error);
+    traversalError = error;
+  }
+  const finding = inspectContent(fragments, { filters });
+  if (finding != null) {
+    res.status(400).json(contentFilterBlockResponse(finding));
+    return true;
+  }
+  if (traversalError != null && isContentTraversalProtected({ error: traversalError, filters })) {
+    res.status(traversalError.statusCode).json(traversalError.body);
+    return true;
+  }
+  return false;
+};
+
+const mergeUserSubmittedPaths = (...pathLists) => [
+  ...new Set(
+    pathLists
+      .flat()
+      .filter((path) => typeof path === 'string' && path.startsWith('/') && path.length <= 2048),
+  ),
+];
+
 router.use(requireJwtAuth);
 
 router.get('/', async (req, res) => {
@@ -115,7 +209,7 @@ router.get('/', async (req, res) => {
  * @param {string} req.body.agentId - The agentId to filter content by
  * @returns {TMessage} The newly created branch message
  */
-router.post('/branch', async (req, res) => {
+router.post('/branch', configMiddleware, async (req, res) => {
   try {
     const { messageId, agentId } = req.body;
     const userId = req.user.id;
@@ -146,10 +240,25 @@ router.post('/branch', async (req, res) => {
 
     /** @type {Array<import('librechat-data-provider').TMessageContentParts>} */
     const filteredContent = [];
-    for (const part of sourceMessage.content) {
+    const sourceUserSubmittedPaths = Array.isArray(sourceMessage.userSubmittedPaths)
+      ? sourceMessage.userSubmittedPaths.filter((path) => typeof path === 'string')
+      : [];
+    const remappedUserSubmittedPaths = sourceUserSubmittedPaths.filter((path) =>
+      path.startsWith('/attachments/'),
+    );
+    for (let sourceIndex = 0; sourceIndex < sourceMessage.content.length; sourceIndex++) {
+      const part = sourceMessage.content[sourceIndex];
       if (part?.agentId === agentId) {
+        const targetIndex = filteredContent.length;
         const { agentId: _a, groupId: _g, ...cleanPart } = part;
         filteredContent.push(cleanPart);
+        const sourcePrefix = `/content/${sourceIndex}`;
+        const targetPrefix = `/content/${targetIndex}`;
+        for (const path of sourceUserSubmittedPaths) {
+          if (path === sourcePrefix || path.startsWith(`${sourcePrefix}/`)) {
+            remappedUserSubmittedPaths.push(`${targetPrefix}${path.slice(sourcePrefix.length)}`);
+          }
+        }
       }
     }
 
@@ -169,11 +278,36 @@ router.post('/branch', async (req, res) => {
       endpoint: sourceMessage.endpoint,
       sender: sourceMessage.sender,
       iconURL: sourceMessage.iconURL,
+      ...(typeof sourceMessage.isUserSubmitted === 'boolean' && {
+        isUserSubmitted: sourceMessage.isUserSubmitted,
+      }),
+      ...(remappedUserSubmittedPaths.length > 0 && {
+        userSubmittedPaths: mergeUserSubmittedPaths(remappedUserSubmittedPaths),
+      }),
       content: filteredContent,
       unfinished: false,
       error: false,
       user: userId,
     };
+
+    let storedMessageForInspection = newMessage;
+    let resolvedFiles = [];
+    if (req.config?.filters?.files?.pii != null) {
+      const fileInspection = await resolveCanonicalFileReferences({
+        filters: req.config.filters,
+        input: newMessage,
+        user: req.user,
+        getFiles: db.getFiles,
+      });
+      storedMessageForInspection = fileInspection.sanitizedInput;
+      resolvedFiles = fileInspection.hydratedFiles;
+    }
+    assertModelBoundContent({
+      filters: req.config?.filters,
+      legacyPii: req.config?.messageFilter?.pii,
+      storedMessages: [storedMessageForInspection],
+      resolvedFiles,
+    });
 
     const savedMessage = await db.saveMessage(
       {
@@ -191,18 +325,25 @@ router.post('/branch', async (req, res) => {
 
     res.status(201).json(savedMessage);
   } catch (error) {
+    if (isContentFilterError(error)) {
+      return res.status(error.statusCode).json(error.body);
+    }
     logger.error('Error creating branch message:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-router.post('/artifact/:messageId', async (req, res) => {
+router.post('/artifact/:messageId', configMiddleware, async (req, res) => {
   try {
     const { messageId } = req.params;
     const { index, original, updated } = req.body;
 
     if (typeof index !== 'number' || index < 0 || original == null || updated == null) {
       return res.status(400).json({ error: 'Invalid request parameters' });
+    }
+
+    if (blockFilteredMessageContent(req, res, { original, updated })) {
+      return;
     }
 
     const message = await db.getMessage({ user: req.user.id, messageId });
@@ -250,6 +391,14 @@ router.post('/artifact/:messageId', async (req, res) => {
       return res.status(400).json({ error: 'Original content not found in target artifact' });
     }
 
+    const filteredArtifact =
+      targetArtifact.source === 'content'
+        ? { content: [{ text: updatedText }] }
+        : { text: updatedText };
+    if (blockFilteredMessageContent(req, res, filteredArtifact)) {
+      return;
+    }
+
     const savedMessage = await db.saveMessage(
       {
         userId: req?.user?.id,
@@ -261,6 +410,12 @@ router.post('/artifact/:messageId', async (req, res) => {
         conversationId: message.conversationId,
         text: message.text,
         content: message.content,
+        userSubmittedPaths: mergeUserSubmittedPaths(
+          message.userSubmittedPaths,
+          targetArtifact.source === 'content'
+            ? `/content/${targetArtifact.partIndex}/text`
+            : '/text',
+        ),
         user: req.user.id,
       },
       { context: 'POST /api/messages/artifact/:messageId' },
@@ -308,9 +463,11 @@ router.get('/:conversationId', prepareMessageRequestValidation, async (req, res)
   }
 });
 
-router.post('/:conversationId', validateMessageReq, async (req, res) => {
+router.post('/:conversationId', storedMessageMutationMiddleware, async (req, res) => {
   try {
     const message = { ...req.body, conversationId: req.params.conversationId };
+    delete message.isUserSubmitted;
+    delete message.userSubmittedPaths;
     const reqCtx = {
       userId: req?.user?.id,
       isTemporary: req?.body?.isTemporary,
@@ -318,7 +475,7 @@ router.post('/:conversationId', validateMessageReq, async (req, res) => {
     };
     const savedMessage = await db.saveMessage(
       reqCtx,
-      { ...message, user: req.user.id },
+      { ...message, user: req.user.id, isUserSubmitted: true },
       { context: 'POST /api/messages/:conversationId' },
     );
     if (!savedMessage) {
@@ -349,12 +506,20 @@ router.get('/:conversationId/:messageId', validateMessageReq, async (req, res) =
   }
 });
 
-router.put('/:conversationId/:messageId', validateMessageReq, async (req, res) => {
+router.put('/:conversationId/:messageId', messageMutationMiddleware, async (req, res) => {
   try {
     const { conversationId, messageId } = req.params;
     const { text, index, model } = req.body;
 
+    if (index !== undefined && (typeof index !== 'number' || index < 0)) {
+      return res.status(400).json({ error: 'Invalid index' });
+    }
+
     if (index === undefined) {
+      if (blockFilteredMessageContent(req, res, { text })) {
+        return;
+      }
+
       /** A user turn's persisted `quotes` are re-prepended into the prompt on
        *  every send, but this edit only changes `text`. Count the merged
        *  text+quotes so the stored `tokenCount` stays authoritative (matching the
@@ -362,7 +527,7 @@ router.put('/:conversationId/:messageId', validateMessageReq, async (req, res) =
       const existing = (
         await db.getMessages(
           { conversationId, messageId, user: req.user.id },
-          'quotes isCreatedByUser',
+          'quotes isCreatedByUser userSubmittedPaths',
         )
       )?.[0];
       const textToCount = mergeQuotedTextForCount(
@@ -370,17 +535,29 @@ router.put('/:conversationId/:messageId', validateMessageReq, async (req, res) =
         existing?.quotes,
         existing?.isCreatedByUser === true,
       );
+      if (
+        blockFilteredChatContent(req, res, {
+          text,
+          quotes: existing?.isCreatedByUser === true ? existing.quotes : undefined,
+        })
+      ) {
+        return;
+      }
       const tokenCount = await countTokens(textToCount, model);
-      const result = await db.updateMessage(req?.user?.id, { messageId, text, tokenCount });
+      const result = await db.updateMessage(req?.user?.id, {
+        messageId,
+        text,
+        tokenCount,
+        userSubmittedPaths: mergeUserSubmittedPaths(existing?.userSubmittedPaths, '/text'),
+      });
       return res.status(200).json(result);
     }
 
-    if (typeof index !== 'number' || index < 0) {
-      return res.status(400).json({ error: 'Invalid index' });
-    }
-
     const message = (
-      await db.getMessages({ conversationId, messageId, user: req.user.id }, 'content tokenCount')
+      await db.getMessages(
+        { conversationId, messageId, user: req.user.id },
+        'content tokenCount userSubmittedPaths',
+      )
     )?.[0];
     if (!message) {
       return res.status(404).json({ error: 'Message not found' });
@@ -401,8 +578,19 @@ router.put('/:conversationId/:messageId', validateMessageReq, async (req, res) =
       return res.status(400).json({ error: 'Cannot update non-text content' });
     }
 
+    if (
+      blockFilteredMessageContent(req, res, {
+        content: [{ [currentPartType]: text }],
+      })
+    ) {
+      return;
+    }
+
     const oldText = updatedContent[index][currentPartType];
     updatedContent[index] = { type: currentPartType, [currentPartType]: text };
+    if (blockFilteredMessageContent(req, res, { content: updatedContent })) {
+      return;
+    }
 
     let tokenCount = message.tokenCount;
     if (tokenCount !== undefined) {
@@ -415,6 +603,10 @@ router.put('/:conversationId/:messageId', validateMessageReq, async (req, res) =
       messageId,
       content: updatedContent,
       tokenCount,
+      userSubmittedPaths: mergeUserSubmittedPaths(
+        message.userSubmittedPaths,
+        `/content/${index}/${currentPartType}`,
+      ),
     });
     return res.status(200).json(result);
   } catch (error) {
@@ -427,6 +619,7 @@ router.put(
   '/:conversationId/:messageId/feedback',
   validateMessageReq,
   configMiddleware,
+  filterFeedbackContent,
   async (req, res) => {
     try {
       const { conversationId, messageId } = req.params;

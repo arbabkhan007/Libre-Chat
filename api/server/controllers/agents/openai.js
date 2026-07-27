@@ -26,8 +26,21 @@ const {
   createSubagentUsageSink,
   getTransactionsConfig,
   resolveRecursionLimit,
-  findPiiMatchInMessages,
+  inspectContent,
+  extractMessageContent,
+  extractModelParameterContent,
+  extractSkillContent,
+  contentFilterBlockResponse,
+  contentFilterUninspectableResponse,
   discoverConnectedAgents,
+  getBlockedOpaqueFileField,
+  getContentTraversalFragments,
+  isContentTraversalProtected,
+  isContentTraversalLimitError,
+  assertModelBoundContent,
+  isContentFilterError,
+  collectReachableAgents,
+  getSafeErrorMetadata,
   getRemoteAgentPermissions,
   createToolExecuteHandler,
   buildNonStreamingResponse,
@@ -59,6 +72,15 @@ const { getModelsConfig } = require('~/server/controllers/ModelController');
 const { logViolation } = require('~/cache');
 const db = require('~/models');
 
+const GENERIC_PROVIDER_ERROR = 'An error occurred while processing the request';
+
+function getUserFacingProviderError(error, appConfig) {
+  if (appConfig?.filters != null || appConfig?.messageFilter?.pii != null) {
+    return GENERIC_PROVIDER_ERROR;
+  }
+  return error instanceof Error ? error.message : 'An error occurred';
+}
+
 /**
  * Creates a tool loader function for the agent.
  * @param {AbortSignal} signal - The abort signal
@@ -88,7 +110,10 @@ function createToolLoader(signal, definitionsOnly = true) {
         streamId: null, // No resumable stream for OpenAI compat
       });
     } catch (error) {
-      logger.error('Error loading tools for agent ' + agentId, error);
+      if (isContentFilterError(error)) {
+        throw error;
+      }
+      logger.error('Error loading tools for agent ' + agentId, getSafeErrorMetadata(error));
     }
   };
 }
@@ -135,6 +160,39 @@ function convertMessages(messages) {
 }
 
 /**
+ * Collect file-derived context exactly as it will be exposed to the model.
+ * Dynamic tool context uses the same synthesis as packages/api/src/agents/run.ts.
+ * @param {Array} agents
+ * @returns {Array}
+ */
+function collectModelBoundAgentFiles(agents) {
+  const files = [];
+  const seenFiles = new Set();
+  for (const agent of agents) {
+    for (const attachment of [
+      ...(agent?.attachments ?? []),
+      ...(agent?.requestAttachments ?? []),
+      ...(agent?.agentContextAttachments ?? []),
+    ]) {
+      if (attachment == null || seenFiles.has(attachment)) {
+        continue;
+      }
+      seenFiles.add(attachment);
+      files.push(attachment);
+    }
+
+    const dynamicToolInstructions = Object.values(agent?.dynamicToolContextMap ?? {})
+      .filter((value) => typeof value === 'string' && value !== '')
+      .join('\n')
+      .trim();
+    if (dynamicToolInstructions !== '') {
+      files.push({ content: dynamicToolInstructions });
+    }
+  }
+  return files;
+}
+
+/**
  * Send an error response in OpenAI format
  */
 function sendErrorResponse(res, statusCode, message, type = 'invalid_request_error', code = null) {
@@ -166,6 +224,79 @@ const OpenAIChatCompletionController = async (req, res) => {
 
   const request = validation.request;
   const agentId = request.model;
+  const manualSkills = extractManualSkills(req.body);
+
+  const uninspectableField = getBlockedOpaqueFileField(appConfig?.filters, request.messages);
+  if (uninspectableField != null) {
+    const blockResponse = contentFilterUninspectableResponse(uninspectableField);
+    return sendErrorResponse(
+      res,
+      400,
+      blockResponse.message,
+      'invalid_request_error',
+      blockResponse.error,
+    );
+  }
+
+  const messageFragments = [];
+  const traversalErrors = [];
+  try {
+    for (const fragment of extractMessageContent(request.messages)) {
+      messageFragments.push(fragment);
+    }
+  } catch (error) {
+    if (!isContentTraversalLimitError(error)) {
+      throw error;
+    }
+    messageFragments.push(...getContentTraversalFragments(error));
+    traversalErrors.push(error);
+  }
+  try {
+    messageFragments.push(...extractModelParameterContent(request));
+  } catch (error) {
+    if (!isContentTraversalLimitError(error)) {
+      throw error;
+    }
+    messageFragments.push(...getContentTraversalFragments(error));
+    traversalErrors.push(error);
+  }
+  const contentFinding = inspectContent(
+    [...messageFragments, ...(manualSkills ?? []).flatMap((name) => extractSkillContent({ name }))],
+    {
+      filters: appConfig?.filters,
+      legacyPii: appConfig?.messageFilter?.pii,
+    },
+  );
+  if (contentFinding != null) {
+    const isLegacyFilter = contentFinding.detectorId === 'legacy-pattern';
+    const blockResponse = contentFilterBlockResponse(contentFinding);
+    return sendErrorResponse(
+      res,
+      400,
+      isLegacyFilter
+        ? `Message contains a ${contentFinding.label}. Remove it and try again.`
+        : blockResponse.message,
+      'invalid_request_error',
+      isLegacyFilter ? 'message_filter_pii_block' : blockResponse.error,
+    );
+  }
+  const traversalError = traversalErrors.find((error) =>
+    isContentTraversalProtected({
+      error,
+      filters: appConfig?.filters,
+      legacyPii: appConfig?.messageFilter?.pii,
+      roles: request.messages.map((message) => message?.role),
+    }),
+  );
+  if (traversalError != null) {
+    return sendErrorResponse(
+      res,
+      traversalError.statusCode,
+      traversalError.body.message,
+      'invalid_request_error',
+      traversalError.body.error,
+    );
+  }
 
   // Look up the agent
   const agent = await db.getAgent({ id: agentId });
@@ -176,17 +307,6 @@ const OpenAIChatCompletionController = async (req, res) => {
       `Agent not found: ${agentId}`,
       'invalid_request_error',
       'model_not_found',
-    );
-  }
-
-  const piiHit = findPiiMatchInMessages(request.messages, appConfig?.messageFilter?.pii);
-  if (piiHit != null) {
-    return sendErrorResponse(
-      res,
-      400,
-      `Message contains a ${piiHit.label}. Remove it and try again.`,
-      'invalid_request_error',
-      'message_filter_pii_block',
     );
   }
 
@@ -298,8 +418,6 @@ const OpenAIChatCompletionController = async (req, res) => {
       getUserById: db.getUserById,
       accessibleSkillIds,
     });
-
-    const manualSkills = extractManualSkills(req.body);
 
     const primaryScopedSkillIds = resolveAgentScopedSkillIds({
       agent,
@@ -448,6 +566,18 @@ const OpenAIChatCompletionController = async (req, res) => {
     }
 
     primaryConfig.edges = discoveredEdges;
+    const runAgents = [primaryConfig, ...handoffAgentConfigs.values()];
+    const modelBoundAgents = collectReachableAgents(runAgents);
+    const manualSkillPrimes = primaryConfig.manualSkillPrimes;
+    const alwaysApplySkillPrimes = primaryConfig.alwaysApplySkillPrimes;
+    assertModelBoundContent({
+      filters: appConfig?.filters,
+      legacyPii: appConfig?.messageFilter?.pii,
+      submittedMessages: request.messages,
+      agents: modelBoundAgents,
+      skills: [...(manualSkillPrimes ?? []), ...(alwaysApplySkillPrimes ?? [])],
+      files: collectModelBoundAgentFiles(modelBoundAgents),
+    });
 
     // Determine if streaming is enabled (check both request and agent config)
     const streamingDisabled = !!primaryConfig.model_parameters?.disableStreaming;
@@ -536,8 +666,6 @@ const OpenAIChatCompletionController = async (req, res) => {
      * LibreChat-style card SSE events don't apply here; only the
      * message-context part carries over.
      */
-    const manualSkillPrimes = primaryConfig.manualSkillPrimes;
-    const alwaysApplySkillPrimes = primaryConfig.alwaysApplySkillPrimes;
     if (
       (manualSkillPrimes && manualSkillPrimes.length > 0) ||
       (alwaysApplySkillPrimes && alwaysApplySkillPrimes.length > 0)
@@ -735,8 +863,6 @@ const OpenAIChatCompletionController = async (req, res) => {
     // the primary and any discovered handoff sub-agents)
     const userMCPAuthMap = discoveredMCPAuthMap ?? primaryConfig.userMCPAuthMap;
 
-    const runAgents = [primaryConfig, ...handoffAgentConfigs.values()];
-
     const run = await createRun({
       agents: runAgents,
       messages: formattedMessages,
@@ -783,7 +909,7 @@ const OpenAIChatCompletionController = async (req, res) => {
     await run.processStream({ messages: formattedMessages }, config, {
       callbacks: {
         [Callback.TOOL_ERROR]: (graph, error, toolId) => {
-          logger.error(`[OpenAI API] Tool Error "${toolId}"`, error);
+          logger.error(`[OpenAI API] Tool Error "${toolId}"`, getSafeErrorMetadata(error));
         },
       },
     });
@@ -809,7 +935,7 @@ const OpenAIChatCompletionController = async (req, res) => {
         model: primaryConfig.model || agent.model_parameters?.model,
       },
     ).catch((err) => {
-      logger.error('[OpenAI API] Error recording usage:', err);
+      logger.error('[OpenAI API] Error recording usage:', getSafeErrorMetadata(err));
     });
 
     // Finalize response
@@ -822,7 +948,10 @@ const OpenAIChatCompletionController = async (req, res) => {
       // Wait for artifact processing after response ends (non-blocking)
       if (artifactPromises.length > 0) {
         Promise.all(artifactPromises).catch((artifactError) => {
-          logger.warn('[OpenAI API] Error processing artifacts:', artifactError);
+          logger.warn(
+            '[OpenAI API] Error processing artifacts:',
+            getSafeErrorMetadata(artifactError),
+          );
         });
       }
     } else {
@@ -831,7 +960,10 @@ const OpenAIChatCompletionController = async (req, res) => {
         try {
           await Promise.all(artifactPromises);
         } catch (artifactError) {
-          logger.warn('[OpenAI API] Error processing artifacts:', artifactError);
+          logger.warn(
+            '[OpenAI API] Error processing artifacts:',
+            getSafeErrorMetadata(artifactError),
+          );
         }
       }
 
@@ -861,8 +993,8 @@ const OpenAIChatCompletionController = async (req, res) => {
       );
     }
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : 'An error occurred';
-    logger.error('[OpenAI API] Error:', error);
+    logger.error('[OpenAI API] Error:', getSafeErrorMetadata(error));
+    const errorMessage = getUserFacingProviderError(error, appConfig);
 
     // Check if we already started streaming (headers sent)
     if (res.headersSent) {
@@ -872,6 +1004,15 @@ const OpenAIChatCompletionController = async (req, res) => {
       writeSSE(res, '[DONE]');
       res.end();
     } else {
+      if (isContentFilterError(error)) {
+        return sendErrorResponse(
+          res,
+          error.statusCode,
+          error.body.message,
+          'invalid_request_error',
+          error.body.error,
+        );
+      }
       // Forward upstream provider status codes (e.g., Anthropic 400s) instead of masking as 500
       const statusCode =
         typeof error?.status === 'number' && error.status >= 400 && error.status < 600
@@ -932,7 +1073,7 @@ const ListModelsController = async (req, res) => {
     });
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Failed to list models';
-    logger.error('[OpenAI API] Error listing models:', error);
+    logger.error('[OpenAI API] Error listing models:', getSafeErrorMetadata(error));
     sendErrorResponse(res, 500, errorMessage, 'server_error');
   }
 };
@@ -999,7 +1140,7 @@ const GetModelController = async (req, res) => {
     });
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : 'Failed to get model';
-    logger.error('[OpenAI API] Error getting model:', error);
+    logger.error('[OpenAI API] Error getting model:', getSafeErrorMetadata(error));
     sendErrorResponse(res, 500, errorMessage, 'server_error');
   }
 };

@@ -9,6 +9,9 @@ const {
   validateActionOAuthMetadata,
   ACTION_CREDENTIAL_REFRESH_MESSAGE,
   buildActionOAuthTokenDeleteQueries,
+  inspectContent,
+  extractAssistantActionContent,
+  contentFilterBlockResponse,
 } = require('@librechat/api');
 const {
   Permissions,
@@ -20,7 +23,11 @@ const {
   validateActionDomain,
   validateAndParseOpenAPISpec,
 } = require('librechat-data-provider');
-const { encryptMetadata, domainParser } = require('~/server/services/ActionService');
+const {
+  decryptMetadata,
+  encryptMetadata,
+  domainParser,
+} = require('~/server/services/ActionService');
 const { findAccessibleResources } = require('~/server/services/PermissionService');
 const { attachOwnerContacts } = require('~/server/services/Agents/ownerContact');
 const db = require('~/models');
@@ -97,6 +104,14 @@ router.post(
       const { functions, action_id: _action_id, metadata: _metadata } = req.body;
       if (!functions.length) {
         return res.status(400).json({ message: 'No functions provided' });
+      }
+
+      const contentFinding = inspectContent(
+        extractAssistantActionContent({ functions, metadata: _metadata }),
+        { filters: req.config?.filters },
+      );
+      if (contentFinding != null) {
+        return res.status(400).json(contentFilterBlockResponse(contentFinding));
       }
 
       const metadata = await encryptMetadata(removeNullishValues(_metadata, true));
@@ -180,6 +195,17 @@ router.post(
         previousLegacyDomain: legacyActionDomainEncode(storedAction?.metadata?.domain),
         storedAction,
       });
+
+      const finalContentFinding = inspectContent(
+        extractAssistantActionContent({
+          functions: plannedUpdate.tools.map((name) => ({ function: { name } })),
+          metadata: await decryptMetadata(plannedUpdate.metadata),
+        }),
+        { filters: req.config?.filters },
+      );
+      if (finalContentFinding != null) {
+        return res.status(400).json(contentFilterBlockResponse(finalContentFinding));
+      }
 
       if (plannedUpdate.requiresCredentialRefresh) {
         return res.status(400).json({
