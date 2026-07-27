@@ -5,6 +5,7 @@ import {
   roleDefaults,
   PermissionTypes,
   getConfigDefaults,
+  isForcedTemporaryRetention,
 } from 'librechat-data-provider';
 import type { IRole, AppConfig } from '@librechat/data-schemas';
 import { isMemoryEnabled } from '~/memory/config';
@@ -317,11 +318,13 @@ export async function updateInterfacePermissions({
           : {}),
       },
       [PermissionTypes.TEMPORARY_CHAT]: {
-        [Permissions.USE]: getPermissionValue(
-          loadedInterface.temporaryChat,
-          defaultPerms[PermissionTypes.TEMPORARY_CHAT]?.[Permissions.USE],
-          defaults.temporaryChat,
-        ),
+        [Permissions.USE]:
+          isForcedTemporaryRetention(loadedInterface.retentionMode) ||
+          getPermissionValue(
+            loadedInterface.temporaryChat,
+            defaultPerms[PermissionTypes.TEMPORARY_CHAT]?.[Permissions.USE],
+            defaults.temporaryChat,
+          ),
       },
       [PermissionTypes.RUN_CODE]: {
         [Permissions.USE]: getPermissionValue(

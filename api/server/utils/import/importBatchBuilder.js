@@ -9,8 +9,14 @@ const {
   Constants,
   RetentionMode,
   openAISettings,
+  isAllDataRetention,
 } = require('librechat-data-provider');
-const { bulkIncrementTagCounts, bulkSaveConvos, bulkSaveMessages } = require('~/models');
+const {
+  applyForcedRetention,
+  bulkIncrementTagCounts,
+  bulkSaveConvos,
+  bulkSaveMessages,
+} = require('~/models');
 const { FALLBACK_MODEL_BY_ENDPOINT } = require('./defaults');
 
 /**
@@ -45,7 +51,11 @@ class ImportBatchBuilder {
       return this.retentionFields;
     }
 
-    if (this.interfaceConfig?.retentionMode !== RetentionMode.ALL) {
+    if (!isAllDataRetention(this.interfaceConfig?.retentionMode)) {
+      this.retentionFields = {};
+      return this.retentionFields;
+    }
+    if (this.interfaceConfig?.retentionMode === RetentionMode.EPHEMERAL) {
       this.retentionFields = {};
       return this.retentionFields;
     }
@@ -150,6 +160,11 @@ class ImportBatchBuilder {
         ),
       );
       await Promise.all(promises);
+      await Promise.all(
+        this.conversations.map(({ conversationId }) =>
+          applyForcedRetention(conversationId, this.requestUserId, this.interfaceConfig),
+        ),
+      );
       logger.debug(
         `user: ${this.requestUserId} | Added ${this.conversations.length} conversations and ${this.messages.length} messages to the DB.`,
       );

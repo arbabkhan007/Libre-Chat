@@ -2,6 +2,7 @@ import { RetentionMode } from 'librechat-data-provider';
 import type { FilterQuery, Model, SortOrder } from 'mongoose';
 import type { DeleteResult } from 'mongoose';
 import type { AppConfig, IChatProjectDocument, IConversation } from '~/types';
+import type { ApplyForcedRetention } from '~/utils/retention';
 import type { MessageMethods } from './message';
 import {
   refreshChatProjectStatsForUser,
@@ -70,6 +71,7 @@ export interface ConversationMethods {
 export function createConversationMethods(
   mongoose: typeof import('mongoose'),
   messageMethods?: Pick<MessageMethods, 'getMessages' | 'deleteMessages'>,
+  applyForcedRetention?: ApplyForcedRetention,
 ): ConversationMethods {
   function getMessageMethods() {
     if (!messageMethods) {
@@ -252,7 +254,12 @@ export function createConversationMethods(
         update.conversationId = newConversationId;
       }
 
-      if (interfaceConfig?.retentionMode === RetentionMode.ALL) {
+      if (interfaceConfig?.retentionMode === RetentionMode.EPHEMERAL) {
+        delete update.isTemporary;
+        delete update.expiredAt;
+        delete unsetFields.isTemporary;
+        delete unsetFields.expiredAt;
+      } else if (interfaceConfig?.retentionMode === RetentionMode.ALL) {
         if (typeof isTemporary === 'boolean') {
           update.isTemporary = isTemporary;
         }
@@ -320,6 +327,18 @@ export function createConversationMethods(
       if (!conversation) {
         logger.debug('[saveConvo] Conversation not found, skipping update');
         return null;
+      }
+
+      if (applyForcedRetention) {
+        const forcedExpiredAt = await applyForcedRetention(
+          conversation.conversationId ?? conversationId,
+          userId,
+          interfaceConfig,
+        );
+        if (forcedExpiredAt instanceof Date) {
+          conversation.isTemporary = true;
+          conversation.expiredAt = forcedExpiredAt;
+        }
       }
 
       if (

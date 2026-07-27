@@ -1,6 +1,7 @@
-const { Constants, ForkOptions } = require('librechat-data-provider');
+const { Constants, ForkOptions, RetentionMode } = require('librechat-data-provider');
 
 jest.mock('~/models', () => ({
+  applyForcedRetention: jest.fn().mockResolvedValue(null),
   getConvo: jest.fn(),
   bulkSaveConvos: jest.fn(),
   getMessages: jest.fn(),
@@ -37,6 +38,7 @@ const {
   cloneMessagesWithTimestamps,
 } = require('./fork');
 const {
+  applyForcedRetention,
   bulkIncrementTagCounts,
   getConvo,
   bulkSaveConvos,
@@ -105,6 +107,21 @@ describe('forkConversation', () => {
     getMessages.mockResolvedValue(mockMessages);
     bulkSaveConvos.mockResolvedValue(null);
     bulkSaveMessages.mockResolvedValue(null);
+  });
+
+  test('applies ephemeral retention to forked conversation and messages', async () => {
+    await forkConversation({
+      originalConvoId: 'abc123',
+      targetMessageId: '3',
+      requestUserId: 'user1',
+      option: ForkOptions.DIRECT_PATH,
+      interfaceConfig: { retentionMode: RetentionMode.EPHEMERAL, temporaryChatRetention: 1 },
+    });
+
+    expect(applyForcedRetention).toHaveBeenCalledWith(expect.any(String), 'user1', {
+      retentionMode: RetentionMode.EPHEMERAL,
+      temporaryChatRetention: 1,
+    });
   });
 
   test('should fork conversation without branches', async () => {
@@ -262,6 +279,19 @@ describe('duplicateConversation', () => {
     bulkSaveConvos.mockResolvedValue(null);
     bulkSaveMessages.mockResolvedValue(null);
     bulkIncrementTagCounts.mockResolvedValue(null);
+  });
+
+  test('applies ephemeral retention to duplicated conversation and messages', async () => {
+    await duplicateConversation({
+      userId: 'user1',
+      conversationId: 'abc123',
+      interfaceConfig: { retentionMode: RetentionMode.EPHEMERAL, temporaryChatRetention: 1 },
+    });
+
+    expect(applyForcedRetention).toHaveBeenCalledWith(expect.any(String), 'user1', {
+      retentionMode: RetentionMode.EPHEMERAL,
+      temporaryChatRetention: 1,
+    });
   });
 
   test('should duplicate conversation and increment tag counts', async () => {

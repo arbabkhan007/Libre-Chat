@@ -1,9 +1,10 @@
 import type { FilterQuery, Model, SortOrder, Types } from 'mongoose';
-import logger from '~/config/winston';
-import { isValidObjectIdString } from '~/utils/objectId';
+import type { AppConfig, IChatProject, IChatProjectDocument, IConversation } from '~/types';
+import type { ApplyForcedRetention } from '~/utils/retention';
 import { buildRetentionVisibilityFilter } from '~/utils/retention';
+import { isValidObjectIdString } from '~/utils/objectId';
 import { escapeRegExp } from '~/utils/string';
-import type { IChatProject, IChatProjectDocument, IConversation } from '~/types';
+import logger from '~/config/winston';
 
 export type ChatProjectSortBy = 'name' | 'createdAt' | 'lastConversationAt';
 export type ChatProjectSortDirection = 'asc' | 'desc';
@@ -51,11 +52,16 @@ export interface ChatProjectMethods {
     projectId: string,
     input: UpdateChatProjectInput,
   ): Promise<IChatProject | null>;
-  deleteChatProject(user: string, projectId: string): Promise<DeleteChatProjectResult>;
+  deleteChatProject(
+    user: string,
+    projectId: string,
+    interfaceConfig?: AppConfig['interfaceConfig'],
+  ): Promise<DeleteChatProjectResult>;
   assignConversationToProject(
     user: string,
     conversationId: string,
     projectId: string | null,
+    interfaceConfig?: AppConfig['interfaceConfig'],
   ): Promise<AssignConversationToProjectResult | null>;
   refreshChatProjectStats(user: string, projectId: string): Promise<IChatProject | null>;
 }
@@ -251,7 +257,10 @@ export async function updateChatProjectLastConversationForUser(
   await ChatProject.updateOne({ _id: new mongoose.Types.ObjectId(projectId), user }, update);
 }
 
-export function createChatProjectMethods(mongoose: typeof import('mongoose')): ChatProjectMethods {
+export function createChatProjectMethods(
+  mongoose: typeof import('mongoose'),
+  applyForcedRetention: ApplyForcedRetention,
+): ChatProjectMethods {
   async function createChatProject(
     user: string,
     input: CreateChatProjectInput,
@@ -360,6 +369,7 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
   async function deleteChatProject(
     user: string,
     projectId: string,
+    interfaceConfig?: AppConfig['interfaceConfig'],
   ): Promise<DeleteChatProjectResult> {
     if (!isValidObjectIdString(projectId)) {
       return { deletedCount: 0, modifiedCount: 0 };
@@ -372,6 +382,16 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
     if (!project) {
       return { deletedCount: 0, modifiedCount: 0 };
     }
+
+    const conversations = await Conversation.find(
+      { user, chatProjectId: projectId },
+      'conversationId',
+    ).lean<Array<Pick<IConversation, 'conversationId'>>>();
+    await Promise.all(
+      conversations.map(({ conversationId }) =>
+        applyForcedRetention(conversationId, user, interfaceConfig),
+      ),
+    );
 
     const [conversationResult, deleteResult] = await Promise.all([
       Conversation.updateMany(
@@ -391,6 +411,7 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
     user: string,
     conversationId: string,
     projectId: string | null,
+    interfaceConfig?: AppConfig['interfaceConfig'],
   ): Promise<AssignConversationToProjectResult | null> {
     const ChatProject = mongoose.models.ChatProject as Model<IChatProjectDocument>;
     const Conversation = mongoose.models.Conversation as Model<IConversation>;
@@ -416,6 +437,16 @@ export function createChatProjectMethods(mongoose: typeof import('mongoose')): C
     }
 
     const previousProjectId = conversation.chatProjectId ?? null;
+
+    /**
+     * Convert the touched conversation to the forced (ephemeral) window before capturing the
+     * updated document. The caller returns this object straight to the client, which writes it
+     * into the active conversation and the React Query cache, so it must already carry the
+     * isTemporary/expiredAt fields rather than a stale pre-conversion snapshot. A no-op outside
+     * forced retention.
+     */
+    await applyForcedRetention(conversationId, user, interfaceConfig);
+
     const update =
       normalizedProjectId == null
         ? { $unset: { chatProjectId: '' } }

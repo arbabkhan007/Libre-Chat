@@ -22,6 +22,13 @@ const db = require('~/models');
 const router = express.Router();
 router.use(requireJwtAuth);
 
+/**
+ * Enforces forced (ephemeral) retention after a message-only update (edit/feedback),
+ * which bypasses the saveMessage/saveConvo enforcement. No-op outside forced retention.
+ */
+const enforceForcedRetention = (req, conversationId) =>
+  db.applyForcedRetention(conversationId, req?.user?.id, req?.config?.interfaceConfig);
+
 router.get('/', async (req, res) => {
   try {
     const user = req.user.id ?? '';
@@ -115,7 +122,7 @@ router.get('/', async (req, res) => {
  * @param {string} req.body.agentId - The agentId to filter content by
  * @returns {TMessage} The newly created branch message
  */
-router.post('/branch', async (req, res) => {
+router.post('/branch', configMiddleware, async (req, res) => {
   try {
     const { messageId, agentId } = req.body;
     const userId = req.user.id;
@@ -196,7 +203,7 @@ router.post('/branch', async (req, res) => {
   }
 });
 
-router.post('/artifact/:messageId', async (req, res) => {
+router.post('/artifact/:messageId', configMiddleware, async (req, res) => {
   try {
     const { messageId } = req.params;
     const { index, original, updated } = req.body;
@@ -308,7 +315,7 @@ router.get('/:conversationId', prepareMessageRequestValidation, async (req, res)
   }
 });
 
-router.post('/:conversationId', validateMessageReq, async (req, res) => {
+router.post('/:conversationId', validateMessageReq, configMiddleware, async (req, res) => {
   try {
     const message = { ...req.body, conversationId: req.params.conversationId };
     const reqCtx = {
@@ -349,79 +356,86 @@ router.get('/:conversationId/:messageId', validateMessageReq, async (req, res) =
   }
 });
 
-router.put('/:conversationId/:messageId', validateMessageReq, async (req, res) => {
-  try {
-    const { conversationId, messageId } = req.params;
-    const { text, index, model } = req.body;
+router.put(
+  '/:conversationId/:messageId',
+  validateMessageReq,
+  configMiddleware,
+  async (req, res) => {
+    try {
+      const { conversationId, messageId } = req.params;
+      const { text, index, model } = req.body;
 
-    if (index === undefined) {
-      /** A user turn's persisted `quotes` are re-prepended into the prompt on
-       *  every send, but this edit only changes `text`. Count the merged
-       *  text+quotes so the stored `tokenCount` stays authoritative (matching the
-       *  send path); a plain text-only count under-reports by the quote block. */
-      const existing = (
-        await db.getMessages(
-          { conversationId, messageId, user: req.user.id },
-          'quotes isCreatedByUser',
-        )
+      if (index === undefined) {
+        /** A user turn's persisted `quotes` are re-prepended into the prompt on
+         *  every send, but this edit only changes `text`. Count the merged
+         *  text+quotes so the stored `tokenCount` stays authoritative (matching the
+         *  send path); a plain text-only count under-reports by the quote block. */
+        const existing = (
+          await db.getMessages(
+            { conversationId, messageId, user: req.user.id },
+            'quotes isCreatedByUser',
+          )
+        )?.[0];
+        const textToCount = mergeQuotedTextForCount(
+          text,
+          existing?.quotes,
+          existing?.isCreatedByUser === true,
+        );
+        const tokenCount = await countTokens(textToCount, model);
+        const result = await db.updateMessage(req?.user?.id, { messageId, text, tokenCount });
+        await enforceForcedRetention(req, conversationId);
+        return res.status(200).json(result);
+      }
+
+      if (typeof index !== 'number' || index < 0) {
+        return res.status(400).json({ error: 'Invalid index' });
+      }
+
+      const message = (
+        await db.getMessages({ conversationId, messageId, user: req.user.id }, 'content tokenCount')
       )?.[0];
-      const textToCount = mergeQuotedTextForCount(
-        text,
-        existing?.quotes,
-        existing?.isCreatedByUser === true,
-      );
-      const tokenCount = await countTokens(textToCount, model);
-      const result = await db.updateMessage(req?.user?.id, { messageId, text, tokenCount });
+      if (!message) {
+        return res.status(404).json({ error: 'Message not found' });
+      }
+
+      const existingContent = message.content;
+      if (!Array.isArray(existingContent) || index >= existingContent.length) {
+        return res.status(400).json({ error: 'Invalid index' });
+      }
+
+      const updatedContent = [...existingContent];
+      if (!updatedContent[index]) {
+        return res.status(400).json({ error: 'Content part not found' });
+      }
+
+      const currentPartType = updatedContent[index].type;
+      if (currentPartType !== ContentTypes.TEXT && currentPartType !== ContentTypes.THINK) {
+        return res.status(400).json({ error: 'Cannot update non-text content' });
+      }
+
+      const oldText = updatedContent[index][currentPartType];
+      updatedContent[index] = { type: currentPartType, [currentPartType]: text };
+
+      let tokenCount = message.tokenCount;
+      if (tokenCount !== undefined) {
+        const oldTokenCount = await countTokens(oldText, model);
+        const newTokenCount = await countTokens(text, model);
+        tokenCount = Math.max(0, tokenCount - oldTokenCount) + newTokenCount;
+      }
+
+      const result = await db.updateMessage(req?.user?.id, {
+        messageId,
+        content: updatedContent,
+        tokenCount,
+      });
+      await enforceForcedRetention(req, conversationId);
       return res.status(200).json(result);
+    } catch (error) {
+      logger.error('Error updating message:', error);
+      res.status(500).json({ error: 'Internal server error' });
     }
-
-    if (typeof index !== 'number' || index < 0) {
-      return res.status(400).json({ error: 'Invalid index' });
-    }
-
-    const message = (
-      await db.getMessages({ conversationId, messageId, user: req.user.id }, 'content tokenCount')
-    )?.[0];
-    if (!message) {
-      return res.status(404).json({ error: 'Message not found' });
-    }
-
-    const existingContent = message.content;
-    if (!Array.isArray(existingContent) || index >= existingContent.length) {
-      return res.status(400).json({ error: 'Invalid index' });
-    }
-
-    const updatedContent = [...existingContent];
-    if (!updatedContent[index]) {
-      return res.status(400).json({ error: 'Content part not found' });
-    }
-
-    const currentPartType = updatedContent[index].type;
-    if (currentPartType !== ContentTypes.TEXT && currentPartType !== ContentTypes.THINK) {
-      return res.status(400).json({ error: 'Cannot update non-text content' });
-    }
-
-    const oldText = updatedContent[index][currentPartType];
-    updatedContent[index] = { type: currentPartType, [currentPartType]: text };
-
-    let tokenCount = message.tokenCount;
-    if (tokenCount !== undefined) {
-      const oldTokenCount = await countTokens(oldText, model);
-      const newTokenCount = await countTokens(text, model);
-      tokenCount = Math.max(0, tokenCount - oldTokenCount) + newTokenCount;
-    }
-
-    const result = await db.updateMessage(req?.user?.id, {
-      messageId,
-      content: updatedContent,
-      tokenCount,
-    });
-    return res.status(200).json(result);
-  } catch (error) {
-    logger.error('Error updating message:', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
+  },
+);
 
 router.put(
   '/:conversationId/:messageId/feedback',
@@ -440,6 +454,7 @@ router.put(
         },
         { context: 'updateFeedback' },
       );
+      await enforceForcedRetention(req, conversationId);
 
       // Best-effort: Assistants messages do not have deterministic AgentRun traces.
       if (!isAssistantsEndpoint(updatedMessage.endpoint)) {
@@ -474,15 +489,21 @@ router.put(
   },
 );
 
-router.delete('/:conversationId/:messageId', validateMessageReq, async (req, res) => {
-  try {
-    const { conversationId, messageId } = req.params;
-    await db.deleteMessages({ messageId, conversationId, user: req.user.id });
-    res.status(204).send();
-  } catch (error) {
-    logger.error('Error deleting message:', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
+router.delete(
+  '/:conversationId/:messageId',
+  validateMessageReq,
+  configMiddleware,
+  async (req, res) => {
+    try {
+      const { conversationId, messageId } = req.params;
+      await db.deleteMessages({ messageId, conversationId, user: req.user.id });
+      await enforceForcedRetention(req, conversationId);
+      res.status(204).send();
+    } catch (error) {
+      logger.error('Error deleting message:', error);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  },
+);
 
 module.exports = router;

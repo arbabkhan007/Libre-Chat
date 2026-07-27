@@ -1,5 +1,5 @@
-import { RetentionMode } from 'librechat-data-provider';
 import { createFallbackRetentionDate } from '@librechat/data-schemas';
+import { RetentionMode, isAllDataRetention } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
 
 type InterfaceConfig = AppConfig['interfaceConfig'];
@@ -103,7 +103,8 @@ async function computeRetentionExpiry(
   req: RetentionRequest | null | undefined,
   dependencies: RetentionDependencies,
 ): Promise<RetentionExpiry> {
-  if (req?.config?.interfaceConfig?.retentionMode === RetentionMode.ALL) {
+  const retentionMode = req?.config?.interfaceConfig?.retentionMode;
+  if (isAllDataRetention(retentionMode)) {
     return createRetentionExpiry(req, dependencies);
   }
 
@@ -177,10 +178,11 @@ const shouldRetainPersistentAgentFile = ({
   toolResource,
 }: AgentFileRetentionRequest): boolean => {
   const interfaceConfig = req?.config?.interfaceConfig;
+  const retentionMode = interfaceConfig?.retentionMode;
   return (
     isPersistentAgentResourceUpload({ messageAttachment, toolResource }) &&
-    (interfaceConfig?.retentionMode !== RetentionMode.ALL ||
-      interfaceConfig?.retainAgentFiles === true)
+    (!isAllDataRetention(retentionMode) ||
+      (retentionMode === RetentionMode.ALL && interfaceConfig?.retainAgentFiles === true))
   );
 };
 
@@ -202,6 +204,9 @@ export async function getAgentFileRetentionExpiry(
  * - `undefined`: no decision can be made because the conversation id or row is missing.
  * - `null`: the share should be stored without an expiration.
  * - `Date`: the share should expire at that date; callers reject already-expired dates.
+ *
+ * Forced-retention parent/child alignment is deliberately not implemented here:
+ * `applyForcedRetention` owns that invariant after the share and its ACL entries exist.
  */
 export async function getSharedLinkExpiration(
   {
@@ -218,7 +223,7 @@ export async function getSharedLinkExpiration(
     return undefined;
   }
 
-  const isRetentionAll = req?.config?.interfaceConfig?.retentionMode === RetentionMode.ALL;
+  const isRetentionAll = isAllDataRetention(req?.config?.interfaceConfig?.retentionMode);
   const convo = await dependencies.getConvo(userId, conversationId);
   if (!convo) {
     return undefined;
