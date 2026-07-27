@@ -128,6 +128,8 @@ const initializeClient = async ({ req, res, signal, endpointOption, jobCreatedAt
 
   /** @type {Array<UsageMetadata>} */
   const collectedUsage = [];
+  /** @type {Array<Object>} */
+  const collectedAnnotations = [];
   /**
    * Vertex Gemini 3 thought signatures captured from `chat_model_end` events,
    * keyed by `tool_call_id`. Persisted on
@@ -344,6 +346,7 @@ const initializeClient = async ({ req, res, signal, endpointOption, jobCreatedAt
     aggregateContent,
     toolEndCallback,
     collectedUsage,
+    collectedAnnotations,
     collectedThoughtSignatures,
     streamId,
     jobCreatedAt,
@@ -1023,6 +1026,7 @@ const initializeClient = async ({ req, res, signal, endpointOption, jobCreatedAt
     agentConfigs,
     eventHandlers,
     collectedUsage,
+    collectedAnnotations,
     collectedThoughtSignatures,
     aggregateContent,
     artifactPromises,
