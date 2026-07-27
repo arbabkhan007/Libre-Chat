@@ -859,12 +859,16 @@ describe('GenerationJobManager startup telemetry', () => {
       expect(job.abortController.signal.aborted).toBe(true);
       expect(abortDisposer).toHaveBeenCalledTimes(1);
       const restored = await jobStore.createJob(streamId, 'user-1');
-      expect(restored.createdAt).toBe(job.createdAt);
+      // A recreate after a delete mints a NEW generation: reusing the deleted stamp is
+      // what would let a stale fenced cleanup match and tear down the replacement. The
+      // Redis path already retains its epoch for this reason (JOB_CREATE_LUA's
+      // retainedEpoch); the in-memory store now matches it.
+      expect(restored.createdAt).toBeGreaterThan(job.createdAt);
 
       manager.prepareForShutdown();
       await manager.destroy();
       await expect(jobStore.getJob(streamId)).resolves.toMatchObject({
-        createdAt: job.createdAt,
+        createdAt: restored.createdAt,
         status: 'running',
       });
     } finally {
@@ -900,12 +904,16 @@ describe('GenerationJobManager startup telemetry', () => {
       expect(job.abortController.signal.aborted).toBe(true);
       expect(abortDisposer).toHaveBeenCalledTimes(1);
       const restored = await jobStore.createJob(streamId, 'user-1');
-      expect(restored.createdAt).toBe(job.createdAt);
+      // A recreate after a delete mints a NEW generation: reusing the deleted stamp is
+      // what would let a stale fenced cleanup match and tear down the replacement. The
+      // Redis path already retains its epoch for this reason (JOB_CREATE_LUA's
+      // retainedEpoch); the in-memory store now matches it.
+      expect(restored.createdAt).toBeGreaterThan(job.createdAt);
 
       manager.prepareForShutdown();
       await manager.destroy();
       await expect(jobStore.getJob(streamId)).resolves.toMatchObject({
-        createdAt: job.createdAt,
+        createdAt: restored.createdAt,
         status: 'running',
       });
     } finally {

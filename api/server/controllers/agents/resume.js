@@ -24,6 +24,11 @@ const {
   getMCPRequestContext,
   cleanupMCPRequestContextForReq,
 } = require('~/server/services/MCPRequestContext');
+const {
+  recordScheduleOutcome,
+  isScheduleLive,
+  clearScheduledJob,
+} = require('~/server/services/Schedules');
 const { saveMessage, getConvo, getMessages } = require('~/models');
 
 /**
@@ -231,6 +236,20 @@ async function finalizeResumedTurn({
     logger.warn(
       `[ResumeAgentController] Skipping resumed finalization — job ${streamId} was replaced`,
     );
+    // The RUN's identity is (scheduleId, scheduledFor), independent of who owns the
+    // conversationId now, so it still has to be settled — otherwise the row stays
+    // active, holds its capacity slot and blocks account deletion until the orphan
+    // sweep. Nothing was persisted before this guard, so `interrupted` is the honest
+    // status rather than claiming output this turn never wrote.
+    if (job.metadata?.scheduleId) {
+      await recordScheduleOutcome({
+        scheduleId: job.metadata.scheduleId,
+        scheduledFor: job.metadata.scheduledFor,
+        status: 'interrupted',
+        conversationId,
+        error: 'Conversation was taken over by a newer turn',
+      });
+    }
     return;
   }
   // Prefer the resumed run's live content: it's complete (seeded with the pre-pause
@@ -354,6 +373,17 @@ async function finalizeResumedTurn({
     logger.warn(
       `[ResumeAgentController] Skipping resumed terminal writes — job ${streamId} was replaced mid-finalize`,
     );
+    // Settle the run even though the terminal job writes are skipped: the response was
+    // already persisted above, so this occurrence produced its output, and leaving the
+    // row `started` would hold a capacity slot and block deletion until the sweep.
+    if (meta.scheduleId) {
+      await recordScheduleOutcome({
+        scheduleId: meta.scheduleId,
+        scheduledFor: meta.scheduledFor,
+        status: 'success',
+        conversationId,
+      });
+    }
     return;
   }
 
@@ -410,10 +440,36 @@ async function finalizeResumedTurn({
   };
 
   await GenerationJobManager.emitDone(streamId, finalEvent, job.createdAt);
+  // Record the schedule outcome from the paused job's metadata BEFORE completeJob
+  // deletes the job: for a scheduled fire that paused for approval, this resume is
+  // the completion point, and the reconciler can't see it (the job record is gone).
+  // If the write fails (transient Mongo outage across its retries), preserve the
+  // completed job so reconcile finalizes success instead of the paused run being
+  // mislabeled interrupted once its job is gone.
+  let scheduleOutcomeRecorded = true;
+  if (meta.scheduleId) {
+    scheduleOutcomeRecorded = await recordScheduleOutcome({
+      scheduleId: meta.scheduleId,
+      scheduledFor: meta.scheduledFor,
+      status: 'success',
+      conversationId,
+    });
+  }
   // Awaited (not fire-and-forget) so the job's terminal write lands before the
   // checkpoint prune, and so a failure here doesn't race the controller's error path.
   try {
-    await GenerationJobManager.completeJob(streamId, undefined, job.createdAt);
+    await GenerationJobManager.completeJob(streamId, undefined, job.createdAt, {
+      preserveForReconcile: Boolean(meta.scheduleId) && !scheduleOutcomeRecorded,
+    });
+    // completeJob early-returns on a job that is no longer `running` — the state a
+    // schedule delete leaves behind (aborted, retained without completedAt). With the
+    // run now terminal, reconcile never rescans it, so nothing else would reap the job.
+    if (meta.scheduleId && scheduleOutcomeRecorded) {
+      await clearScheduledJob(streamId, {
+        scheduleId: meta.scheduleId,
+        scheduledFor: meta.scheduledFor,
+      });
+    }
   } catch (completeErr) {
     logger.error('[ResumeAgentController] Failed to complete resumed turn', completeErr);
   }
@@ -481,6 +537,43 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
   const pendingAction = job.metadata?.pendingAction;
   if (job.status !== 'requires_action') {
     return res.status(409).json({ error: 'No live pending action to resume' });
+  }
+  // A scheduled run's approval must not start a NEW billed generation once its schedule
+  // stopped being live. Account deletion marks every schedule `deleting` as its FIRST
+  // step, before draining; without this a resume landing mid-drain promotes the job to
+  // `running` after the drain already judged it settleable, so quiesce reports the
+  // account drained while a generation is still persisting messages for it. Also covers
+  // an owner delete/edit landing while the prompt sat unanswered.
+  // The revision the fire was CLAIMED under, replayed so the resume applies the same
+  // fence the fire boundary did: an owner edit landing while the approval sat unanswered
+  // means the paused turn's prompt/agent came from a config that has since been
+  // replaced. Absent on either side leaves the fence off, so older jobs keep working.
+  const pausedConfigRevision =
+    job.metadata?.scheduleConfigRevision != null
+      ? Number(job.metadata.scheduleConfigRevision)
+      : undefined;
+  if (
+    job.metadata?.scheduleId &&
+    !(await isScheduleLive(job.metadata.scheduleId, pausedConfigRevision, {
+      // An AUTOMATIC occurrence must not resume onto a schedule that has since been
+      // auto-disabled: the policy flips `enabled` without touching configRevision, so
+      // no other gate here can see it, and approving hours later would run a fresh
+      // billed turn for a schedule the system already switched off.
+      automatic: job.metadata.scheduleManual !== '1',
+    }))
+  ) {
+    logger.info(
+      `[ResumeAgentController] Refusing resume for a schedule no longer live: ${job.metadata.scheduleId}`,
+    );
+    try {
+      await GenerationJobManager.expireApproval(streamId, pendingAction?.actionId);
+    } catch (err) {
+      logger.warn(
+        '[ResumeAgentController] Failed to expire action on a dead schedule',
+        err?.message ?? err,
+      );
+    }
+    return res.status(409).json({ error: 'This scheduled run is no longer active' });
   }
   if (isPendingActionStale({ pendingAction })) {
     // The action expired between the pending-action SSE and this submit. Drive the expiry
@@ -553,14 +646,17 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
     return res.status(429).json({ error: 'Too many concurrent requests' });
   }
 
+  // v1 scope: the scheduler does NOT orchestrate resumes. A scheduled run that pauses
+  // for approval released its capacity slot on pause and is handed off — from here it is
+  // an ordinary paused conversation the user resumes through the chat UI. The scheduler
+  // only OBSERVES the eventual outcome below (so the schedule card reflects it); it does
+  // not reserve, lease, or fence this resume. Scheduled HITL orchestration is a
+  // fast-follow behind the experimental flag.
   // Atomically claim the resume. The single winner drives the run; a racing second
   // submit (double-click, two tabs) gets false and must not re-drive — that would
-  // re-execute tools and double-bill.
-  //
-  // The claim runs AFTER the slot increment above but BEFORE the run's own try/finally
-  // that releases it, so a store/Redis error here (unlike the clean `!claimed` branch)
-  // would leak the concurrency slot until the counter TTL expires — spuriously 429'ing
-  // the user when they retry the still-paused approval. Release the slot on that path too.
+  // re-execute tools and double-bill. Do NOT release the reservation on a lost claim:
+  // the claim winner drives the `started` run this (or the concurrent same-pause)
+  // request reserved, and an unreserved-but-promoted row is healed by the reconciler.
   let claimed;
   let checkpointGeneration;
   try {
@@ -574,6 +670,58 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
   if (!claimed) {
     await decrementPendingRequest(userId);
     return res.status(409).json({ error: 'This action was already resolved or has expired' });
+  }
+
+  // RE-CHECK after winning the CAS, not only before it. The pre-claim check above is
+  // ~100 lines and a concurrency round trip away from this point, and a schedule delete
+  // or account-deletion drain can begin in that window: the drain reads the job, sees
+  // `requires_action`, judges it settleable and terminalizes the run — then this resume
+  // promotes the job and generates for a schedule (or account) already torn down.
+  // Ordering it AFTER the claim is what closes the race rather than narrowing it: the
+  // CAS is what promotes the job to `running`, so a drain that starts after this point
+  // observes a running generation and waits for it, while one that started before it is
+  // caught here.
+  if (job.metadata?.scheduleId) {
+    const stillLive = await isScheduleLive(job.metadata.scheduleId, pausedConfigRevision, {
+      automatic: job.metadata.scheduleManual !== '1',
+    }).catch(() => false);
+    if (!stillLive) {
+      logger.info(
+        `[ResumeAgentController] Schedule ${job.metadata.scheduleId} went away mid-resume; ` +
+          'aborting the claimed turn before it generates',
+      );
+      // PRESERVE until the outcome is durable: the default abort deletes the job, and
+      // if the Mongo write below exhausts its retries that job is the only evidence the
+      // run stopped. Retained, reconcile settles it; deleted, the row is stranded.
+      await GenerationJobManager.abortJob(streamId, {
+        expectedCreatedAt: job.createdAt,
+        preserveForReconcile: true,
+      }).catch((err) =>
+        logger.warn('[ResumeAgentController] Failed to abort a superseded resume', err),
+      );
+      // Settle the run too. The CAS already promoted it out of `requires_action`, so
+      // without this the row stays active with no generation — holding a capacity slot
+      // and blocking deletion until the orphan sweep.
+      const settled = await recordScheduleOutcome({
+        scheduleId: job.metadata.scheduleId,
+        scheduledFor: job.metadata.scheduledFor,
+        status: 'interrupted',
+        conversationId,
+        error: 'Schedule was no longer active when the approval was answered',
+      });
+      // Only once the outcome is durable is the retained job disposable; reconcile no
+      // longer scans a settled run, so nothing else would reap it.
+      if (settled) {
+        await clearScheduledJob(streamId, {
+          scheduleId: job.metadata.scheduleId,
+          scheduledFor: job.metadata.scheduledFor,
+        }).catch((err) =>
+          logger.warn('[ResumeAgentController] Failed to clear a superseded resume job', err),
+        );
+      }
+      await decrementPendingRequest(userId);
+      return res.status(409).json({ error: 'This scheduled run is no longer active' });
+    }
   }
 
   // Seed the run-scoped MCP request-context store BEFORE the ACK: once `res.json`
@@ -717,6 +865,16 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
       // resume) drops them, so an expiring re-pause doesn't lose them; finalize later
       // overwrites content and merges attachments onto the saved message.
       await persistRePauseProgress({ req, client, job, streamId, conversationId });
+      // Move the scheduled run back to `requires_action`: it paused again, so it
+      // should stop counting as active (started) for overlap/capacity.
+      if (job.metadata?.scheduleId) {
+        await recordScheduleOutcome({
+          scheduleId: job.metadata.scheduleId,
+          scheduledFor: job.metadata.scheduledFor,
+          status: 'requires_action',
+          conversationId,
+        });
+      }
       return;
     }
 
@@ -789,12 +947,37 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
       } catch (emitErr) {
         logger.error('[ResumeAgentController] Failed to emit resume error', emitErr);
       }
+      // Record the schedule error now: for a scheduled fire that paused and
+      // then failed on resume, this is the terminal point, and the job is about
+      // to be deleted (the reconciler wouldn't see the error). If the write fails
+      // (Mongo down across its retries), preserve the completed job so reconcile
+      // records the failure instead of the run lingering to the abandonment sweep.
+      let scheduleOutcomeRecorded = true;
+      if (job.metadata?.scheduleId) {
+        scheduleOutcomeRecorded = await recordScheduleOutcome({
+          scheduleId: job.metadata.scheduleId,
+          scheduledFor: job.metadata.scheduledFor,
+          status: 'error',
+          conversationId: streamId,
+          error: err?.message ?? 'Resume failed',
+        });
+      }
       try {
         await GenerationJobManager.completeJob(
           streamId,
           err?.message ?? 'Resume failed',
           job.createdAt,
+          {
+            preserveForReconcile: Boolean(job.metadata?.scheduleId) && !scheduleOutcomeRecorded,
+          },
         );
+        // Same early-return leak as the success path above.
+        if (job.metadata?.scheduleId && scheduleOutcomeRecorded) {
+          await clearScheduledJob(streamId, {
+            scheduleId: job.metadata.scheduleId,
+            scheduledFor: job.metadata.scheduledFor,
+          });
+        }
       } catch (completeErr) {
         logger.error('[ResumeAgentController] Failed to finalize failed resume', completeErr);
         // Last resort: force a terminal state so the job isn't orphaned in `running`.

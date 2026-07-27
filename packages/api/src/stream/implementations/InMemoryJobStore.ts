@@ -19,9 +19,14 @@ import {
   isPendingActionStale,
 } from '~/stream/interfaces/IJobStore';
 import { toPendingSteer } from '~/stream/SteeringLifecycle';
+import { nextGenerationStamp } from '../generationStamp';
 
 /** Recovery window for parked steers (mirrors Redis's completed-job TTL). */
 export const PARKED_STEERS_TTL_MS: number = 5 * 60 * 1000;
+
+/** How long a stream's generation stamp is remembered after its job is gone (24h,
+ *  matching RedisJobStore's generation-key TTL). */
+const GENERATION_STAMP_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Content state for a job - volatile, in-memory only.
@@ -56,6 +61,16 @@ export class InMemoryJobStore implements IJobStore {
    * inactivity (a hung generation) rather than age (a long but live stream).
    */
   private lastActivity = new Map<string, number>();
+
+  /**
+   * Maps streamId -> last generation stamp minted for it. Deliberately OUTLIVES the
+   * job: deriving the next stamp from `jobs` alone made the fence monotonic only while
+   * the job existed, so a replacement created in the same millisecond as a DELETED
+   * generation was handed that generation's exact `createdAt`, and a stale fenced
+   * cleanup would then match and delete the live replacement. Delete-then-recreate is
+   * exactly what the fence guards, so the epoch has to survive the delete.
+   */
+  private lastGenerationStamp = new Map<string, number>();
 
   /** Maps streamId -> FIFO queue of pending steer messages. */
   private steerQueues = new Map<string, SteerQueueItem[]>();
@@ -128,19 +143,27 @@ export class InMemoryJobStore implements IJobStore {
       await this.evictOldest();
     }
 
-    const now = Date.now();
     const job: SerializableJobData = {
       ...initialMetadata,
       streamId,
       userId,
       ...(tenantId && { tenantId }),
       status: 'running',
-      createdAt: previousCreatedAt == null ? now : Math.max(now, previousCreatedAt + 1),
+      // STRICTLY monotonic per streamId. createdAt is the generation fence, and a
+      // streamId is deliberately reused across generations, so two createJob calls
+      // landing in the same millisecond would otherwise mint identical tokens and let
+      // a stale caller's guard pass against the replacement. Seeded from the epoch map
+      // rather than `jobs`: deleteJob clears `jobs`, so a delete-then-recreate inside one
+      // millisecond would re-mint the DELETED generation's exact stamp and every fence
+      // downstream would authorize the very delete it exists to refuse. The Redis path
+      // retains its epoch for the same reason.
+      createdAt: nextGenerationStamp(this.lastGenerationStamp.get(streamId)),
       ...(conversationId !== undefined && { conversationId }),
       syncSent: false,
     };
 
     this.jobs.set(streamId, job);
+    this.lastGenerationStamp.set(streamId, job.createdAt);
     this.contentState.delete(streamId);
     // Clear any prior activity timestamp so a replacement reusing this streamId
     // (the controller handles job replacement) falls back to the fresh createdAt
@@ -234,6 +257,9 @@ export class InMemoryJobStore implements IJobStore {
   }
 
   async deleteJob(streamId: string, expectedCreatedAt?: number): Promise<boolean> {
+    // Generation-fenced, and guarded BEFORE any teardown: a refused delete must leave
+    // the replacement generation's state completely untouched. `lastGenerationStamp` is
+    // deliberately NOT cleared below — the epoch has to outlive the job it belongs to.
     const job = this.jobs.get(streamId);
     if (!job || (expectedCreatedAt != null && job.createdAt !== expectedCreatedAt)) {
       return false;
@@ -300,6 +326,16 @@ export class InMemoryJobStore implements IJobStore {
       }
     }
 
+    // Generation stamps outlive their jobs on purpose, so nothing else bounds this map.
+    // A stamp only has to beat the window in which the wall clock could still collide
+    // with it, which is milliseconds; a day is a wide margin, after which Date.now()
+    // is unambiguously larger and the entry is dead weight.
+    for (const [streamId, stamp] of this.lastGenerationStamp) {
+      if (now - stamp > GENERATION_STAMP_RETENTION_MS && !this.jobs.has(streamId)) {
+        this.lastGenerationStamp.delete(streamId);
+      }
+    }
+
     for (const [streamId, job] of this.jobs) {
       const isFinished = ['complete', 'error', 'aborted'].includes(job.status);
       if (isFinished && job.completedAt) {
@@ -316,12 +352,20 @@ export class InMemoryJobStore implements IJobStore {
         // deleting the job would silently drop them otherwise.
         this.parkQueuedSteers(streamId, job, now);
         job.status = 'aborted';
-        job.completedAt = now;
         job.error = 'Approval expired before a decision was made';
         delete job.pendingAction;
         delete job.pendingActionId;
-        if (this.ttlAfterComplete === 0) {
-          toDelete.push({ streamId, createdAt: job.createdAt });
+        // A SCHEDULED fire's expired approval is retained rather than reaped: the
+        // schedules reconciler observes this aborted job to settle the requires_action
+        // run promptly (deleting it afterward), and without it the run waits out the
+        // 25-hour abandonment window instead. Withholding `completedAt` is what keeps
+        // it alive, so an ORDINARY approval must still be stamped or the TTL sweep
+        // (which only reaps terminal jobs that have one) never reclaims it.
+        if (!job.scheduleId) {
+          job.completedAt = now;
+          if (this.ttlAfterComplete === 0) {
+            toDelete.push({ streamId, createdAt: job.createdAt });
+          }
         }
       } else if (this.staleJobTimeout > 0 && job.status === 'running') {
         // Failsafe: reap jobs stuck in "running" with no generation activity for

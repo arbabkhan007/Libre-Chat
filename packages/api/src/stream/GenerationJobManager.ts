@@ -874,6 +874,13 @@ class GenerationJobManagerClass {
         conversationId: jobData.conversationId,
         userMessage: jobData.userMessage,
         responseMessageId: jobData.responseMessageId,
+        // Scheduled-fire identity. Callers read `job.metadata.scheduleId` to attribute a
+        // run to its schedule and to tell it from a replacement interactive turn that
+        // reused the conversationId, so it has to survive the facade.
+        scheduleId: jobData.scheduleId,
+        scheduledFor: jobData.scheduledFor,
+        scheduleManual: jobData.scheduleManual,
+        scheduleConfigRevision: jobData.scheduleConfigRevision,
         sender: jobData.sender,
         endpoint: jobData.endpoint,
         iconURL: jobData.iconURL,
@@ -1089,7 +1096,19 @@ class GenerationJobManagerClass {
    * fully transmitted. It will be cleaned up when subscribers disconnect or
    * by the periodic cleanup job.
    */
-  async completeJob(streamId: string, error?: string, expectedCreatedAt?: number): Promise<void> {
+  /**
+   * `options.preserveForReconcile` RETAINS the terminal job record (WITHOUT `completedAt`)
+   * instead of deleting it. It is set when a scheduled run's inline outcome write has
+   * exhausted its Mongo retries, making this job the only surviving evidence that the run
+   * finished — the schedules reconciler reads it and deletes it afterward. Omitting
+   * `completedAt` is what keeps the finished-job sweep from reaping that evidence first.
+   */
+  async completeJob(
+    streamId: string,
+    error?: string,
+    expectedCreatedAt?: number,
+    options?: { preserveForReconcile?: boolean },
+  ): Promise<void> {
     const observedRuntime = this.runtimeState.get(streamId);
     const targetCreatedAt = expectedCreatedAt ?? observedRuntime?.createdAt;
     const jobData = await this.jobStore.getJob(streamId);
@@ -1141,7 +1160,7 @@ class GenerationJobManagerClass {
         from: 'running',
         to: 'error',
         expectCreatedAt: createdAt,
-        patch: { completedAt: Date.now(), error },
+        patch: { ...(options?.preserveForReconcile ? {} : { completedAt: Date.now() }), error },
       });
       if (!finalized) {
         await this.reconcileLostTerminalTransition(streamId, createdAt, runtime);
@@ -1194,13 +1213,13 @@ class GenerationJobManagerClass {
       from: 'running',
       to: 'complete',
       expectCreatedAt: createdAt,
-      patch: { completedAt: Date.now() },
+      patch: { ...(options?.preserveForReconcile ? {} : { completedAt: Date.now() }) },
     });
     if (!completed) {
       await this.reconcileLostTerminalTransition(streamId, createdAt, runtime);
       return;
     }
-    if (this._cleanupOnComplete) {
+    if (this._cleanupOnComplete && !options?.preserveForReconcile) {
       // A same-stream replacement created after the completion CAS makes this
       // a safe no-op rather than deleting the replacement generation.
       await this.jobStore.deleteJob(streamId, createdAt);
@@ -1243,10 +1262,43 @@ class GenerationJobManagerClass {
     streamId: string,
     options?: {
       transformAbortContent?: (content: TMessageContentParts[]) => TMessageContentParts[];
+      /**
+       * Retain the aborted job (as `aborted`, WITHOUT `completedAt`) instead of deleting
+       * it, so a scheduled-fire reconciler whose inline outcome write failed can still
+       * observe the abort. The reconciler deletes it afterward.
+       */
+      preserveForReconcile?: boolean;
+      /**
+       * Generation fence for a caller that decided to abort from an EARLIER observation.
+       * The scheduler checks a job's scheduled identity and then awaits, so without this
+       * an interactive turn replacing the job at that conversationId in the interval
+       * would receive the abort signal, terminal event and cleanup meant for the run.
+       * Everything dev fences here derives from the fresh read below, which cannot
+       * express "the generation I already looked at".
+       */
+      expectedCreatedAt?: number;
     },
   ): Promise<AbortResult> {
     const observedRuntime = this.runtimeState.get(streamId);
     const jobData = await this.jobStore.getJob(streamId);
+
+    if (
+      options?.expectedCreatedAt != null &&
+      (jobData == null || jobData.createdAt !== options.expectedCreatedAt)
+    ) {
+      // Placed BEFORE the branches below: both call reconcileInactiveGeneration, which
+      // releases job ownership — a real side effect on the wrong generation.
+      logger.debug(`[GenerationJobManager] Abort skipped (generation mismatch): ${streamId}`);
+      recordGenerationJob(this.storeLabel, 'abort_failed');
+      return {
+        text: '',
+        content: [],
+        jobData: null,
+        success: false,
+        finalEvent: null,
+        collectedUsage: [],
+      };
+    }
 
     if (!jobData) {
       if (observedRuntime) {
@@ -1383,7 +1435,9 @@ class GenerationJobManagerClass {
       from: abortableStatus,
       to: 'aborted',
       expectCreatedAt: jobData.createdAt,
-      patch: { completedAt: Date.now() },
+      // preserveForReconcile omits completedAt so the finished-job sweep can't reap the
+      // abort before the schedules reconciler observes it (see completeJob).
+      patch: { ...(options?.preserveForReconcile ? {} : { completedAt: Date.now() }) },
     });
     if (!finalized) {
       await this.reconcileLostTerminalTransition(streamId, jobData.createdAt, runtime);
@@ -1424,7 +1478,7 @@ class GenerationJobManagerClass {
     if (runtime) {
       runtime.startupTelemetry = undefined;
     }
-    if (this._cleanupOnComplete) {
+    if (this._cleanupOnComplete && !options?.preserveForReconcile) {
       // A replacement created after the abort CAS makes this a safe no-op.
       await this.jobStore.deleteJob(streamId, jobData.createdAt);
     }
@@ -3189,10 +3243,15 @@ class GenerationJobManagerClass {
     } catch (err) {
       logger.warn(`[GenerationJobManager] Failed to read approval before expiry ${streamId}`, err);
     }
+    // Forward the job we ALREADY read. Without it the expiry re-reads the store, which
+    // is not just a wasted round trip: the preserve decision keys on `scheduleId`, so a
+    // second read that returns null (or a replacement) would drop a scheduled run's
+    // retained evidence — the opposite of what the first read established.
     const expiredCreatedAt = await this._approvals.expireWithIdentity(
       streamId,
       actionId,
       observedJob?.createdAt,
+      observedJob,
     );
     if (expiredCreatedAt == null) {
       return false;

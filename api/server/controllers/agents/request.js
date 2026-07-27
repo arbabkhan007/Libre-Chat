@@ -12,7 +12,9 @@ const {
   decrementPendingRequest,
   sanitizeMessageForTransmit,
   checkAndIncrementPendingRequest,
+  exemptFromConcurrencyLimiter,
   isUnpersistedPreliminaryParent,
+  isScheduleFireRequest,
   resolveConversationAnchor,
   getAgentStartupTelemetry,
   acceptAgentStartupTelemetry,
@@ -24,6 +26,11 @@ const {
 } = require('~/server/services/MCPRequestContext');
 const { handleAbortError } = require('~/server/middleware');
 const { logViolation } = require('~/cache');
+const {
+  recordScheduleOutcome,
+  isScheduleLive,
+  clearScheduledJob,
+} = require('~/server/services/Schedules');
 const { saveMessage, getMessages, getConvo } = require('~/models');
 
 function createCloseHandler(abortController) {
@@ -155,7 +162,12 @@ async function finishResumableRequest(req, userId) {
   try {
     await cleanupMCPRequestContextForReq(req);
   } finally {
-    await decrementPendingRequest(userId);
+    // Mirrors the increment: only an AUTOMATIC fire skipped the counter, so only it
+    // must skip the decrement. Uses the decision captured at request start, not a
+    // re-check of the expiring token.
+    if (!exemptFromConcurrencyLimiter(req)) {
+      await decrementPendingRequest(userId);
+    }
   }
 }
 
@@ -206,11 +218,43 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     parentMessageId = null,
     overrideParentMessageId = null,
     responseMessageId: editedResponseMessageId = null,
+    scheduleId: bodyScheduleId = null,
+    scheduledFor: bodyScheduledFor = null,
+    scheduleConfigRevision: bodyScheduleConfigRevision = null,
   } = req.body;
 
+  // Only honor schedule bookkeeping fields on a server-minted scheduled fire
+  // (scope-claim verified). A normal chat could otherwise pass an arbitrary
+  // scheduleId and corrupt another schedule's lastRun/counters via the hook.
+  // Prefer the decision the chat route captured right after auth: the short-lived
+  // fire token can expire during the slower chat middleware, so re-verifying here
+  // would wrongly demote a valid fire to an ordinary chat and orphan its run.
+  const isScheduledFire =
+    typeof req._isScheduledFire === 'boolean' ? req._isScheduledFire : isScheduleFireRequest(req);
+  // Capture the decision on req: the short-lived fire token expires mid-run, so
+  // cleanup must not re-verify it (an expired token would read as non-scheduled
+  // and wrongly decrement the concurrent-request counter it never incremented).
+  req._isScheduledFire = isScheduledFire;
+  const scheduleId = isScheduledFire ? bodyScheduleId : null;
+  const scheduledFor = isScheduledFire ? bodyScheduledFor : null;
+  const scheduleConfigRevision = isScheduledFire
+    ? (bodyScheduleConfigRevision ?? undefined)
+    : undefined;
+
   const userId = req.user.id;
+  // Treat "new" as a placeholder that needs a real UUID (the frontend may send "new").
   const isNewConvo = !reqConversationId || reqConversationId === 'new';
-  const conversationId = isNewConvo ? crypto.randomUUID() : reqConversationId;
+  // A verified scheduled fire may supply its own new-conversation id so its run row can
+  // record the id BEFORE the request runs, making the occurrence's job findable by
+  // reconciliation even if the post-accept detail write fails. Gated on the fire flag so
+  // an ordinary chat can't pin an arbitrary conversation id.
+  const scheduledNewConversationId =
+    isScheduledFire && typeof req.body?.newConversationId === 'string'
+      ? req.body.newConversationId
+      : null;
+  const conversationId = isNewConvo
+    ? (scheduledNewConversationId ?? crypto.randomUUID())
+    : reqConversationId;
   const conversationAnchorPromise = resolveConversationCreatedAt({
     userId,
     conversationId,
@@ -235,8 +279,8 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
    *  Resolved from the agent's actual endpoint once the client is initialized. */
   let titleTiming = 'immediate';
 
-  // Generate conversationId upfront if not provided - streamId === conversationId always
-  // Treat "new" as a placeholder that needs a real UUID (frontend may send "new" for new convos)
+  // streamId === conversationId always; both are resolved above so the conversation
+  // anchor can be prefetched.
   const streamId = conversationId;
   req.body.conversationId = conversationId;
 
@@ -323,15 +367,30 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     }
   }
 
-  const { allowed, pendingRequests, limit } = await checkAndIncrementPendingRequest(userId);
-  if (!allowed) {
-    if (ownsIdempotencyClaim) {
-      await GenerationJobManager.releaseGeneration(userId, clientRequestId).catch(() => {});
+  // AUTOMATIC scheduled fires bypass the interactive concurrent-request limiter (like
+  // the message-rate limiters): a user with active chats or several schedules due at
+  // once would otherwise get 429s recorded as schedule errors, walking valid schedules
+  // toward auto-disable. Scheduler caps govern their concurrency.
+  //
+  // Run Now does NOT get that exemption. It is user-paced and can be fired across
+  // several schedules while the same user already has interactive generations running,
+  // so exempting it lets one user run unbounded concurrent generations — and unlike an
+  // automatic occurrence, a 429 here is surfaced to the clicking user rather than
+  // booked against the schedule (see the throttled branch in fireSchedule).
+  // Shared predicate, not a hand-rolled copy: the acquire and both release points
+  // live in different files, and re-deriving it at each is what let them drift.
+  const exemptFromConcurrency = exemptFromConcurrencyLimiter(req);
+  if (!exemptFromConcurrency) {
+    const { allowed, pendingRequests, limit } = await checkAndIncrementPendingRequest(userId);
+    if (!allowed) {
+      if (ownsIdempotencyClaim) {
+        await GenerationJobManager.releaseGeneration(userId, clientRequestId).catch(() => {});
+      }
+      const violationInfo = getViolationInfo(pendingRequests, limit);
+      await logViolation(req, res, ViolationTypes.CONCURRENT, violationInfo, violationInfo.score);
+      startupTelemetry?.end('rejected');
+      return res.status(429).json(violationInfo);
     }
-    const violationInfo = getViolationInfo(pendingRequests, limit);
-    await logViolation(req, res, ViolationTypes.CONCURRENT, violationInfo, violationInfo.score);
-    startupTelemetry?.end('rejected');
-    return res.status(429).json(violationInfo);
   }
   startupTelemetry?.mark('request_admitted');
 
@@ -363,14 +422,67 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
         // Persist temporary-chat state so a HITL resume keeps the resumed response
         // non-persisted instead of trusting the resume request to re-send the flag.
         isTemporary: req.body?.isTemporary,
+        // Persist schedule bookkeeping ATOMICALLY with the create, so a concurrent
+        // quiesce can identity-match and abort THIS job from the moment it exists, and
+        // so a HITL resume can record the outcome (the resume request carries no
+        // scheduleId). Only set for verified fires.
+        // scheduleManual records the fire's classification: a paused approval can be
+        // answered up to the abandonment window later, and the resume must apply the
+        // same admission rules this boundary does — which needs to know whether the
+        // occurrence was automatic or an explicit Run Now.
+        ...(scheduleId
+          ? {
+              scheduleId,
+              scheduledFor,
+              ...(req._isManualScheduledFire === true ? { scheduleManual: '1' } : {}),
+              ...(typeof scheduleConfigRevision === 'number'
+                ? { scheduleConfigRevision: String(scheduleConfigRevision) }
+                : {}),
+            }
+          : {}),
         responseMessageId: preliminaryResponseMessageId,
         userMessage: preliminaryUserMessage,
       },
     });
     startupTelemetry?.mark('job_created');
+    jobCreatedAt = job.createdAt; // Capture creation time to detect job replacement
+
+    // Re-fence a scheduled fire against a delete/quiesce that landed in the claim ->
+    // POST window: the reservation row existed but this job did not yet, so the
+    // deletion's identity-guarded abort could not have seen it. The identity is now
+    // attached (above, atomically), so re-check liveness and, if a delete landed,
+    // terminalize the run and tear the job down BEFORE any messages are persisted.
+    // Scoped to scheduled fires, so interactive chat never pays for it.
+    if (scheduleId) {
+      if (
+        !(await isScheduleLive(scheduleId, scheduleConfigRevision, {
+          automatic: req._isManualScheduledFire !== true,
+        }))
+      ) {
+        logger.info(
+          `[AgentController] Scheduled fire aborted before start; schedule ${scheduleId} no longer active`,
+        );
+        const outcomeRecorded = await recordScheduleOutcome({
+          scheduleId,
+          scheduledFor,
+          status: 'interrupted',
+          conversationId: streamId,
+        });
+        // Terminalize as ABORTED, not complete: if the outcome write failed a preserved
+        // `complete` job would be mapped to `success` by the schedules reconciler,
+        // mislabeling this pre-start abort as a successful run. abortJob stores it as
+        // `aborted` (reconcile -> interrupted), preserved only when the outcome write
+        // failed so the evidence survives.
+        await GenerationJobManager.abortJob(streamId, {
+          preserveForReconcile: !outcomeRecorded,
+          expectedCreatedAt: jobCreatedAt,
+        }).catch(() => undefined);
+        startupTelemetry?.end('aborted');
+        return res.json({ streamId, conversationId, status: 'aborted' });
+      }
+    }
     acceptAgentStartupTelemetry(req, streamId);
     startupTelemetry?.mark('metadata_persisted');
-    jobCreatedAt = job.createdAt; // Capture creation time to detect job replacement
     req._resumableStreamId = streamId;
     getMCPRequestContext(req, undefined, { cleanupOnResponse: false });
 
@@ -471,16 +583,35 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     client = result.client;
 
     if (job.abortController.signal.aborted) {
-      await GenerationJobManager.completeJob(
-        streamId,
-        'Request aborted during initialization',
-        jobCreatedAt,
-      ).catch((completeErr) => {
-        logger.warn(
-          '[ResumableAgentController] completeJob failed after initialization abort',
-          completeErr,
-        );
-      });
+      if (scheduleId) {
+        // A scheduled fire aborted during initialization (e.g. a delete/quiesce now
+        // identity-matches this job) must record its terminal outcome and preserve the
+        // aborted job when that write fails — otherwise the `started` ScheduleRun row
+        // consumes global capacity until the orphan sweep and the aborted evidence can
+        // be reaped before the reconciler sees it. Mirror the liveness-abort path
+        // (abortJob -> reconcile 'interrupted', not 'success').
+        const recorded = await recordScheduleOutcome({
+          scheduleId,
+          scheduledFor,
+          status: 'interrupted',
+          conversationId: streamId,
+        });
+        await GenerationJobManager.abortJob(streamId, {
+          preserveForReconcile: !recorded,
+          expectedCreatedAt: jobCreatedAt,
+        }).catch(() => undefined);
+      } else {
+        await GenerationJobManager.completeJob(
+          streamId,
+          'Request aborted during initialization',
+          jobCreatedAt,
+        ).catch((completeErr) => {
+          logger.warn(
+            '[ResumableAgentController] completeJob failed after initialization abort',
+            completeErr,
+          );
+        });
+      }
       startupTelemetry?.end('aborted');
       try {
         await finishResumableRequest(req, userId);
@@ -800,11 +931,25 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           // (so a fast /resume isn't 429'd); only release here if that didn't happen.
           // Always run the MCP request-context cleanup.
           await cleanupMCPRequestContextForReq(req);
-          if (!client?.pendingRequestReleased) {
+          // Mirrors the increment: only an AUTOMATIC fire skipped the counter. A Run Now
+          // holds a real slot, so it must release here like an interactive turn.
+          if (!exemptFromConcurrency && !client?.pendingRequestReleased) {
             await decrementPendingRequest(userId);
           }
           if (client) {
             disposeClient(client);
+          }
+          // Record a scheduled fire's pause as `requires_action` NOW (not on the
+          // next reconcile sweep): overlap/capacity checks key on `started`, so a
+          // run left `started` while paused would wrongly block a run-now or the
+          // next occurrence. A failed write just falls back to reconcile marking it.
+          if (scheduleId) {
+            await recordScheduleOutcome({
+              scheduleId,
+              scheduledFor,
+              status: 'requires_action',
+              conversationId: streamId,
+            });
           }
           logger.debug(
             `[ResumableAgentController] Turn paused for approval; awaiting resume: ${streamId}`,
@@ -885,6 +1030,19 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           job.abortController.signal.removeEventListener('abort', abortTitleOnJobAbort);
           acceptsTitleEvents = false;
           resolveConvoReady();
+          // The RUN is identified by (scheduleId, scheduledFor), not by who owns the
+          // conversationId now — so a replacement turn must not stop us settling it.
+          // Both messages were persisted above, so this occurrence genuinely produced
+          // its output; skipping the outcome left the row `started`, holding a global
+          // capacity slot and blocking account deletion until the orphan sweep.
+          if (scheduleId) {
+            await recordScheduleOutcome({
+              scheduleId,
+              scheduledFor,
+              status: 'success',
+              conversationId: streamId,
+            });
+          }
           // Still decrement pending request since we incremented at start
           await finishResumableRequest(req, userId);
           startupTelemetry?.end('replaced');
@@ -968,10 +1126,44 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           });
 
           await GenerationJobManager.emitDone(streamId, finalEvent, jobCreatedAt);
+          // Record the schedule success BEFORE completeJob: the default job manager
+          // deletes completed jobs immediately, so if this write ran after and the
+          // process died in between, reconciliation would see no job for the still
+          // `started` run and mislabel a success as interrupted. If the write itself
+          // fails (transient Mongo outage across its retries), preserve the completed
+          // job so the reconciler can finalize it as success from the retained status
+          // instead of deleting the evidence.
+          let scheduleOutcomeRecorded = true;
+          if (scheduleId) {
+            scheduleOutcomeRecorded = await recordScheduleOutcome({
+              scheduleId,
+              scheduledFor,
+              status: 'success',
+              conversationId: conversation?.conversationId,
+            });
+          }
           startupTelemetry?.end('completed_without_delta');
-          void GenerationJobManager.completeJob(streamId, undefined, jobCreatedAt).catch((err) => {
+          const completion = GenerationJobManager.completeJob(streamId, undefined, jobCreatedAt, {
+            preserveForReconcile: !scheduleOutcomeRecorded,
+          }).catch((err) => {
             logger.warn('[ResumableAgentController] Failed to finalize completed job', err);
           });
+          // Normally fire-and-forget so the request isn't held on the terminal write.
+          // When the outcome write FAILED this call is the only thing retaining the job
+          // as reconcile evidence, so request cleanup or process exit must not outrun it.
+          if (!scheduleOutcomeRecorded) {
+            await completion;
+          } else if (scheduleId) {
+            // completeJob returns early for a job that is no longer `running` — which is
+            // exactly the state a schedule delete leaves behind (aborted, retained
+            // without completedAt). With the run now terminal, reconcile never scans it
+            // again, so nothing else would ever reap that job. Identity- and
+            // generation-fenced, and a no-op when completeJob already deleted it.
+            await completion;
+            await clearScheduledJob(streamId, { scheduleId, scheduledFor }).catch((err) =>
+              logger.warn('[ResumableAgentController] Failed to clear reconciled job', err),
+            );
+          }
           await finishResumableRequest(req, userId);
         } else {
           const finalEvent = {
@@ -992,12 +1184,36 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           });
 
           await GenerationJobManager.emitDone(streamId, finalEvent, jobCreatedAt);
+          // Record the abort BEFORE completeJob so the run doesn't linger as `started`
+          // (blocking run-now/overlap until the 30-minute orphan cutoff).
+          let abortOutcomeRecorded = true;
+          if (scheduleId) {
+            abortOutcomeRecorded = await recordScheduleOutcome({
+              scheduleId,
+              scheduledFor,
+              status: 'interrupted',
+              conversationId: conversation?.conversationId,
+            });
+          }
           startupTelemetry?.end('aborted');
-          void GenerationJobManager.completeJob(streamId, 'Request aborted', jobCreatedAt).catch(
-            (err) => {
-              logger.warn('[ResumableAgentController] Failed to finalize aborted job', err);
-            },
-          );
+          // Only finalize/clean the job when the outcome is recorded. When it isn't
+          // (Mongo down), leave any reconcile evidence the abort route preserved (an
+          // `aborted` job) intact — overwriting it here as an `error` job would make
+          // reconcile count a user stop toward failure auto-disable.
+          if (abortOutcomeRecorded) {
+            void GenerationJobManager.completeJob(streamId, 'Request aborted', jobCreatedAt).catch(
+              (err) => {
+                logger.warn('[ResumableAgentController] Failed to finalize aborted job', err);
+              },
+            );
+            // completeJob no-ops on the already-terminal job a schedule delete leaves
+            // behind, and the run is terminal now, so reconcile will not rescan it.
+            if (scheduleId) {
+              await clearScheduledJob(streamId, { scheduleId, scheduledFor }).catch((err) =>
+                logger.warn('[ResumableAgentController] Failed to clear reconciled job', err),
+              );
+            }
+          }
           await finishResumableRequest(req, userId);
         }
 
@@ -1047,10 +1263,29 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
         // Check if this was an abort (not a real error)
         const wasAborted = job.abortController.signal.aborted || error.message?.includes('abort');
 
+        let errorScheduleOutcomeRecorded = true;
+        if (scheduleId) {
+          errorScheduleOutcomeRecorded = await recordScheduleOutcome({
+            scheduleId,
+            scheduledFor,
+            status: wasAborted ? 'interrupted' : 'error',
+            conversationId: streamId,
+            error: wasAborted ? undefined : error.message,
+          });
+        }
+
         if (wasAborted) {
           logger.debug(`[ResumableAgentController] Generation aborted for ${streamId}`);
           startupTelemetry?.end('aborted');
-          // abortJob already handled emitDone and completeJob
+          // abortJob already handled emitDone and completeJob — but when the abort came
+          // from a SCHEDULE DELETE the job was retained (aborted, no completedAt), and
+          // the outcome just recorded above makes the run terminal, so reconcile will
+          // never rescan it. Nothing else would reap the retained job.
+          if (scheduleId && errorScheduleOutcomeRecorded) {
+            await clearScheduledJob(streamId, { scheduleId, scheduledFor }).catch((err) =>
+              logger.warn('[ResumableAgentController] Failed to clear reconciled job', err),
+            );
+          }
         } else {
           logger.error(`[ResumableAgentController] Generation error for ${streamId}:`, error);
           // Close the steer queue BEFORE the error event reaches clients: a
@@ -1093,14 +1328,25 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           } finally {
             startupTelemetry?.end('error', error);
           }
-          await GenerationJobManager.completeJob(streamId, error.message, jobCreatedAt).catch(
-            (completeErr) => {
-              logger.warn(
-                '[ResumableAgentController] completeJob failed during generation-error cleanup',
-                completeErr,
-              );
-            },
-          );
+          // MUST be awaited: when recordScheduleOutcome exhausted its retries this is the
+          // only write that retains the job as reconcile evidence. Unawaited, request
+          // cleanup (or process exit) can outrun it and the run is left unreconcilable.
+          await GenerationJobManager.completeJob(streamId, error.message, jobCreatedAt, {
+            preserveForReconcile: Boolean(scheduleId) && !errorScheduleOutcomeRecorded,
+          }).catch((completeErr) => {
+            logger.warn(
+              '[ResumableAgentController] completeJob failed during generation-error cleanup',
+              completeErr,
+            );
+          });
+          // Same early return as the success path: completeJob no-ops on a job that is
+          // already terminal (what a schedule delete leaves behind), and the now-terminal
+          // run is no longer reconciled, so nothing else would reap it.
+          if (scheduleId && errorScheduleOutcomeRecorded) {
+            await clearScheduledJob(streamId, { scheduleId, scheduledFor }).catch((err) =>
+              logger.warn('[ResumableAgentController] Failed to clear reconciled job', err),
+            );
+          }
         }
 
         try {
@@ -1155,6 +1401,22 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     } finally {
       startupTelemetry?.end('error', error);
     }
+    // A scheduled fire whose run row is already `started` (inserted before the
+    // early 200) must be terminalized here — an init failure after acceptance
+    // would otherwise leave it running until orphan reconciliation. Before
+    // completeJob deletes the job (same ordering rationale as the success path).
+    // If the outcome write fails (Mongo down across its retries), preserve the
+    // completed job so reconcile records the failure instead of losing the count.
+    let initScheduleOutcomeRecorded = true;
+    if (scheduleId) {
+      initScheduleOutcomeRecorded = await recordScheduleOutcome({
+        scheduleId,
+        scheduledFor,
+        status: 'error',
+        error: error.message,
+        conversationId: streamId,
+      });
+    }
     // Finalize THIS failed job before releasing the idempotency claim. Releasing first would
     // let the client's retry win the same key and createJob() the same streamId while we are
     // still here. The generation guard is defense-in-depth around that ordering. A
@@ -1163,14 +1425,14 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
     // and the concurrency slot leaks — so swallow its error. (A failed completeJob did not
     // finalize anything, so releasing afterward can't let it abort a later replacement.)
     if (jobCreatedAt != null) {
-      await GenerationJobManager.completeJob(streamId, error.message, jobCreatedAt).catch(
-        (completeErr) => {
-          logger.warn(
-            '[ResumableAgentController] completeJob failed during init-error cleanup',
-            completeErr,
-          );
-        },
-      );
+      await GenerationJobManager.completeJob(streamId, error.message, jobCreatedAt, {
+        preserveForReconcile: Boolean(scheduleId) && !initScheduleOutcomeRecorded,
+      }).catch((completeErr) => {
+        logger.warn(
+          '[ResumableAgentController] completeJob failed during init-error cleanup',
+          completeErr,
+        );
+      });
     }
     if (ownsIdempotencyClaim) {
       await GenerationJobManager.releaseGeneration(userId, clientRequestId).catch(() => {});

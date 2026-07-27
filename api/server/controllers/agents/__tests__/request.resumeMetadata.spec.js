@@ -107,6 +107,9 @@ jest.mock('@librechat/api', () => ({
   buildMessageFiles: jest.fn(() => []),
   resolveTitleTiming: jest.fn(() => 'immediate'),
   resolveConversationAnchor: jest.requireActual('@librechat/api').resolveConversationAnchor,
+  // Real predicate, not a stub: it decides whether this request holds a concurrency
+  // slot, and a stub here would hide a drift between the acquire and release sites.
+  exemptFromConcurrencyLimiter: jest.requireActual('@librechat/api').exemptFromConcurrencyLimiter,
   GenerationJobManager: mockGenerationJobManager,
   getReferencedQuotes: jest.fn((quotes) => {
     if (!Array.isArray(quotes)) {
@@ -125,6 +128,7 @@ jest.mock('@librechat/api', () => ({
   decrementPendingRequest: (...args) => mockDecrementPendingRequest(...args),
   sanitizeMessageForTransmit: jest.fn((message) => message),
   checkAndIncrementPendingRequest: (...args) => mockCheckAndIncrementPendingRequest(...args),
+  isScheduleFireRequest: jest.fn(() => false),
   getAgentStartupTelemetry: (...args) => mockGetAgentStartupTelemetry(...args),
   acceptAgentStartupTelemetry: (...args) => mockAcceptAgentStartupTelemetry(...args),
   isUnpersistedPreliminaryParent: async ({
@@ -161,6 +165,13 @@ jest.mock('~/server/middleware', () => ({
 
 jest.mock('~/cache', () => ({
   logViolation: jest.fn(),
+}));
+
+jest.mock('~/server/services/Schedules', () => ({
+  recordScheduleOutcome: jest.fn(() => Promise.resolve()),
+  // request.js destructures this at import time; omitting it makes the pre-start
+  // liveness re-check a call on undefined.
+  isScheduleLive: jest.fn(() => Promise.resolve(true)),
 }));
 
 jest.mock('~/models', () => ({
@@ -917,6 +928,7 @@ describe('ResumableAgentController resume metadata', () => {
       'conversation-123',
       expect.any(String),
       1000,
+      { preserveForReconcile: false },
     );
     expect(mockGenerationJobManager.releaseGeneration).toHaveBeenCalledWith('user-123', 'req-abc');
     // completeJob must finalize the failed job BEFORE the claim is released, or a racing
@@ -973,6 +985,7 @@ describe('ResumableAgentController resume metadata', () => {
       'conversation-123',
       'init boom after res.json',
       1000,
+      { preserveForReconcile: false },
     );
     expect(mockGenerationJobManager.releaseGeneration).toHaveBeenCalledWith('user-123', 'req-abc');
     expect(mockDecrementPendingRequest).toHaveBeenCalledWith('user-123');
@@ -1086,6 +1099,7 @@ describe('ResumableAgentController resume metadata', () => {
       'conversation-123',
       generationError.message,
       1000,
+      { preserveForReconcile: false },
     );
     expect(mockGenerationJobManager.completeJob.mock.invocationCallOrder[0]).toBeLessThan(
       mockDecrementPendingRequest.mock.invocationCallOrder[0],

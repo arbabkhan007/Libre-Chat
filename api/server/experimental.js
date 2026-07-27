@@ -39,6 +39,7 @@ const {
   sweepOrphanedPreviews,
 } = require('~/models');
 const { checkMigrations } = require('./services/start/migration');
+const { configureGenerationStreams } = require('@librechat/api');
 const initializeMCPs = require('./services/initializeMCPs');
 const configureSocialLogins = require('./socialLogins');
 const createSpaFallback = require('./utils/fallback');
@@ -251,6 +252,24 @@ if (cluster.isMaster) {
   let shouldStartExpiredFileSweep = false;
   let expiredFileSweepOptions = null;
   let expiredFileSweepStarted = false;
+  let schedulesReady = false;
+  const SCHEDULE_WRITE_READ_ONLY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+  /**
+   * Refuse schedule WRITES in this clustered entrypoint. v1 supports single-process
+   * scheduling only, and this process never arms the engine, so accepting a create or
+   * run-now here would persist a schedule nothing will ever fire. Reads stay open so an
+   * operator can still inspect existing schedules.
+   */
+  const rejectScheduleWritesUntilReady = (req, res, next) => {
+    if (schedulesReady || SCHEDULE_WRITE_READ_ONLY_METHODS.has(req.method)) {
+      return next();
+    }
+    return res.status(501).json({
+      code: 'SCHEDULES_NOT_SUPPORTED',
+      error: 'Scheduled chats are not available in clustered mode.',
+    });
+  };
 
   const startExpiredFileSweepOnce = () => {
     if (!shouldStartExpiredFileSweep || expiredFileSweepStarted || !expiredFileSweepOptions) {
@@ -311,6 +330,13 @@ if (cluster.isMaster) {
     await loadToolApprovalHooks(toolApproval?.enabled ? toolApproval.hooks : undefined, {
       basePath: path.resolve(__dirname, '../..'),
     });
+    // Configure + initialize the generation stream services. This worker previously
+    // only set the approval-expiry handler and NEVER called configure()/initialize(),
+    // so every worker silently ran on the unconfigured default (private in-memory)
+    // store even with USE_REDIS_STREAMS — making the multiworker scheduler private,
+    // so cross-worker aborts and orphan recovery could not work. Shared with
+    // api/server/index.js so both topologies initialize identically.
+    configureGenerationStreams();
     expiredFileSweepOptions = { appConfig, loadAppConfig: getAppConfig };
     startExpiredFileSweepOnce();
     await performStartupChecks(appConfig);
@@ -436,6 +462,7 @@ if (cluster.isMaster) {
     app.use('/api/agents', routes.agents);
     app.use('/api/banner', routes.banner);
     app.use('/api/memories', routes.memories);
+    app.use('/api/schedules', rejectScheduleWritesUntilReady, routes.schedules);
     app.use('/api/permissions', routes.accessPermissions);
     app.use('/api/tags', routes.tags);
     app.use('/api/mcp', routes.mcp);
@@ -474,6 +501,11 @@ if (cluster.isMaster) {
         await initializeMCPs();
         await initializeOAuthReconnectManager();
         await checkMigrations();
+        // v1 scope: scheduled chats are SINGLE-PROCESS only, so this clustered
+        // entrypoint deliberately does not arm the scheduler. Running it per worker
+        // needs cross-worker abort + orphan recovery over a shared stream store, which
+        // is a fast-follow. schedulesReady stays false, so schedule writes are refused
+        // here rather than silently accepted by a process that will never fire them.
       } catch (initErr) {
         logger.error(`Worker ${process.pid} post-listen initialization failed:`, initErr);
         process.exit(1);

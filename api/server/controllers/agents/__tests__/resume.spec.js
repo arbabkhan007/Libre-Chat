@@ -29,6 +29,7 @@ const TENANT_ID = 'tenant-1';
 const AGENT_ID = 'agent-abc';
 const CONVO_ID = 'convo-123';
 const ACTION_ID = 'action-xyz';
+const SCHEDULED_FOR = '2026-07-26T12:00:00.000Z';
 const RESPONSE_MSG_ID = 'resp-1';
 const USER_MSG_ID = 'umsg-1';
 const THREAD_PARENT_ID = 'thread-parent-1';
@@ -55,6 +56,7 @@ const mockGenerationJobManager = {
   emitError: jest.fn(),
   completeJob: jest.fn(),
   expireApproval: jest.fn(),
+  abortJob: jest.fn(),
   approvals: { resolve: jest.fn() },
 };
 
@@ -86,12 +88,25 @@ jest.mock('@librechat/api', () => ({
 
 jest.mock('~/models', () => ({
   saveMessage: (...args) => mockSaveMessage(...args),
+  // The schedules service validates its deps at construction; these suites load it
+  // transitively, so the mock must supply the account-deletion barrier probe.
+  isUserDeleting: jest.fn(async () => false),
   getConvo: (...args) => mockGetConvo(...args),
   getMessages: (...args) => mockGetMessages(...args),
 }));
 
 jest.mock('~/server/cleanup', () => ({
   disposeClient: (...args) => mockDisposeClient(...args),
+}));
+
+const mockRecordScheduleOutcome = jest.fn(async () => true);
+const mockIsScheduleLive = jest.fn(async () => true);
+const mockClearScheduledJob = jest.fn(async () => undefined);
+
+jest.mock('~/server/services/Schedules', () => ({
+  recordScheduleOutcome: (...args) => mockRecordScheduleOutcome(...args),
+  isScheduleLive: (...args) => mockIsScheduleLive(...args),
+  clearScheduledJob: (...args) => mockClearScheduledJob(...args),
 }));
 
 jest.mock('~/server/services/MCPRequestContext', () => ({
@@ -202,6 +217,11 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
     mockGenerationJobManager.emitChunk.mockResolvedValue(undefined);
     mockGenerationJobManager.completeJob.mockResolvedValue(undefined);
     mockGenerationJobManager.approvals.resolve.mockResolvedValue(true);
+    mockRecordScheduleOutcome.mockResolvedValue(true);
+    mockIsScheduleLive.mockResolvedValue(true);
+    mockGenerationJobManager.abortJob.mockResolvedValue({ success: true });
+    mockClearScheduledJob.mockReset();
+    mockClearScheduledJob.mockResolvedValue(undefined);
 
     // `decrementPendingRequest` runs in the controller's `finally` on every
     // post-ACK path, so resolving on it signals the async continuation is done.
@@ -311,6 +331,145 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       const res = await post(approveBody());
       expect(res.status).toBe(404);
       expect(res.body.error).toMatch(/no paused generation/i);
+    });
+
+    /**
+     * Account deletion marks every schedule `deleting` as its FIRST step, then drains.
+     * A resume landing mid-drain would promote the job to `running` after the drain
+     * already judged it settleable, so quiesce reports the account drained while a
+     * generation is still persisting messages for it.
+     */
+    it('409 when the resumed run belongs to a schedule that is no longer live', async () => {
+      mockGenerationJobManager.getJob.mockResolvedValue(
+        makeToolApprovalJob({ metadata: { scheduleId: 'sched-1', scheduledFor: SCHEDULED_FOR } }),
+      );
+      mockIsScheduleLive.mockResolvedValue(false);
+
+      const res = await post(approveBody());
+
+      expect(res.status).toBe(409);
+      expect(mockIsScheduleLive).toHaveBeenCalledWith('sched-1', undefined, { automatic: true });
+      expect(mockGenerationJobManager.approvals.resolve).not.toHaveBeenCalled();
+      // The prompt is retired so the stream gets a terminal event instead of hanging.
+      expect(mockGenerationJobManager.expireApproval).toHaveBeenCalledWith(CONVO_ID, ACTION_ID);
+    });
+
+    /**
+     * An approval can be answered long after the fire, so the classification has to
+     * travel on the job. A Run Now stays admissible on a disabled schedule (the user
+     * asked for it); an automatic occurrence does not.
+     */
+    /**
+     * An owner edit while the approval sits unanswered means the paused turn's
+     * prompt/agent came from a config that has since been replaced. The fire boundary
+     * refuses that; the resume must apply the same fence, which requires the claimed
+     * revision to travel on the job.
+     */
+    /**
+     * A replacement turn owns the conversationId, but the RUN's identity is
+     * (scheduleId, scheduledFor) — so it still has to be settled. Skipping it left the
+     * row `started`, holding a global capacity slot and blocking account deletion until
+     * the 30-minute orphan sweep.
+     */
+    it('settles the run even when a newer turn replaced the job', async () => {
+      mockGenerationJobManager.getJob.mockResolvedValue(
+        makeToolApprovalJob({ metadata: { scheduleId: 'sched-1', scheduledFor: SCHEDULED_FOR } }),
+      );
+      // The finalize-time re-read sees a DIFFERENT generation.
+      mockJobStore.getJob.mockResolvedValue({ createdAt: 9999 });
+
+      await post(approveBody());
+      await settled;
+
+      expect(mockRecordScheduleOutcome).toHaveBeenCalledWith(
+        expect.objectContaining({ scheduleId: 'sched-1', status: 'interrupted' }),
+      );
+    });
+
+    it('replays the claimed config revision into the resume gate', async () => {
+      mockGenerationJobManager.getJob.mockResolvedValue(
+        makeToolApprovalJob({
+          metadata: {
+            scheduleId: 'sched-1',
+            scheduledFor: SCHEDULED_FOR,
+            scheduleConfigRevision: '7',
+          },
+        }),
+      );
+
+      await post(approveBody());
+
+      expect(mockIsScheduleLive).toHaveBeenCalledWith('sched-1', 7, { automatic: true });
+      await settled;
+    });
+
+    it('carries the Run Now classification through to the resume gate', async () => {
+      mockGenerationJobManager.getJob.mockResolvedValue(
+        makeToolApprovalJob({
+          metadata: {
+            scheduleId: 'sched-1',
+            scheduledFor: SCHEDULED_FOR,
+            scheduleManual: '1',
+          },
+        }),
+      );
+
+      await post(approveBody());
+
+      expect(mockIsScheduleLive).toHaveBeenCalledWith('sched-1', undefined, { automatic: false });
+      await settled;
+    });
+
+    /**
+     * The pre-claim check is ~100 lines and a concurrency round trip from the CAS. A
+     * delete landing in that window would otherwise have the resume promote the job and
+     * generate for a schedule already torn down — the drain having already judged the
+     * paused run settleable.
+     */
+    it('aborts the claimed turn when the schedule dies between the check and the CAS', async () => {
+      mockGenerationJobManager.getJob.mockResolvedValue(
+        makeToolApprovalJob({ metadata: { scheduleId: 'sched-1', scheduledFor: SCHEDULED_FOR } }),
+      );
+      // Live at the pre-claim gate, gone by the time the claim is won.
+      mockIsScheduleLive.mockResolvedValueOnce(true).mockResolvedValue(false);
+
+      const res = await post(approveBody());
+
+      expect(res.status).toBe(409);
+      expect(mockGenerationJobManager.approvals.resolve).toHaveBeenCalled();
+      // The CAS already promoted the job, so it must be torn back down rather than left
+      // running for a schedule that no longer exists.
+      expect(mockGenerationJobManager.abortJob).toHaveBeenCalledWith(
+        CONVO_ID,
+        expect.objectContaining({ expectedCreatedAt: 1000 }),
+      );
+    });
+
+    it('resumes normally while the schedule is still live', async () => {
+      mockGenerationJobManager.getJob.mockResolvedValue(
+        makeToolApprovalJob({ metadata: { scheduleId: 'sched-1', scheduledFor: SCHEDULED_FOR } }),
+      );
+
+      const res = await post(approveBody());
+
+      expect(res.status).toBe(200);
+      expect(mockGenerationJobManager.approvals.resolve).toHaveBeenCalled();
+      await settled;
+      // The retained job must be cleared once the outcome lands: completeJob no-ops on
+      // an already-terminal job, and reconcile no longer scans a settled run.
+      expect(mockClearScheduledJob).toHaveBeenCalledWith(CONVO_ID, {
+        scheduleId: 'sched-1',
+        scheduledFor: SCHEDULED_FOR,
+      });
+    });
+
+    it('never consults the schedule gate for an ordinary interactive pause', async () => {
+      mockGenerationJobManager.getJob.mockResolvedValue(makeToolApprovalJob());
+
+      await post(approveBody());
+
+      expect(mockIsScheduleLive).not.toHaveBeenCalled();
+      await settled;
     });
 
     it('403 when the job belongs to another user', async () => {
@@ -791,7 +950,9 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       });
       expect(typeof finalEvent.title).toBe('string');
 
-      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, undefined, 1000);
+      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, undefined, 1000, {
+        preserveForReconcile: false,
+      });
       expect(mockDeleteAgentCheckpoint).toHaveBeenCalledWith(
         CONVO_ID,
         { type: 'mongo' },
@@ -1019,7 +1180,9 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       expect(client.resumeCompletion).toHaveBeenCalledWith(
         expect.objectContaining({ resumeValue: { answer: 'call it report.pdf' } }),
       );
-      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, undefined, 1000);
+      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, undefined, 1000, {
+        preserveForReconcile: false,
+      });
     });
 
     it('generates a title for a first-turn pause before completing the stream', async () => {
@@ -1034,7 +1197,9 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
 
       expect(mockAddTitle).toHaveBeenCalledTimes(1);
       // Title is emitted (and the job completed) — order matters but both must happen.
-      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, undefined, 1000);
+      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, undefined, 1000, {
+        preserveForReconcile: false,
+      });
     });
 
     it('still finalizes the turn when first-turn title generation throws', async () => {
@@ -1056,7 +1221,9 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
         expect.any(Object),
         1000,
       );
-      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, undefined, 1000);
+      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, undefined, 1000, {
+        preserveForReconcile: false,
+      });
     });
   });
 
@@ -1178,7 +1345,9 @@ describe('ResumeAgentController (POST /agents/chat/resume)', () => {
       await flush();
 
       expect(mockGenerationJobManager.emitError).toHaveBeenCalledWith(CONVO_ID, 'boom', 1000);
-      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, 'boom', 1000);
+      expect(mockGenerationJobManager.completeJob).toHaveBeenCalledWith(CONVO_ID, 'boom', 1000, {
+        preserveForReconcile: false,
+      });
       expect(mockDeleteAgentCheckpoint).toHaveBeenCalledWith(
         CONVO_ID,
         { type: 'mongo' },

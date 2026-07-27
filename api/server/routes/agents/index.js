@@ -10,6 +10,9 @@ const {
   deleteAgentCheckpoint,
   attachAskUserQuestionArgs,
   createMessageFilterPii,
+  readScheduleFireClaims,
+  exemptFromIpLimiter,
+  exemptFromUserLimiter,
 } = require('@librechat/api');
 const { createSseStreamTelemetry } = require('@librechat/api/telemetry');
 const { logger } = require('@librechat/data-schemas');
@@ -23,6 +26,7 @@ const {
   messageUserLimiter,
 } = require('~/server/middleware');
 const SteerController = require('~/server/controllers/agents/steer');
+const { recordScheduleOutcome, clearScheduledJob } = require('~/server/services/Schedules');
 const { saveMessage } = require('~/models');
 const responses = require('./responses');
 const openai = require('./openai');
@@ -53,6 +57,17 @@ router.use('/v1/responses', responses);
 router.use('/v1', openai);
 
 router.use(requireJwtAuth);
+// Capture the scheduled-fire identity IMMEDIATELY after auth — ahead of checkBan, whose
+// cache/store lookups are asynchronous and can outlast the 60-second fire token. Reading
+// the claims after them would demote an already-authenticated fire to an ordinary chat,
+// subjecting it to the interactive limiters and orphaning its run. Everything downstream
+// reads these captured flags rather than re-verifying an expiring token.
+router.use((req, _res, next) => {
+  const claims = readScheduleFireClaims(req);
+  req._isScheduledFire = claims.scheduled;
+  req._isManualScheduledFire = claims.manual;
+  next();
+});
 router.use(checkBan);
 router.use(uaParser);
 
@@ -312,6 +327,12 @@ router.post('/chat/abort', configMiddleware, async (req, res) => {
       if (activeJob?.status !== 'running') {
         continue;
       }
+      // A background scheduled fire shares this per-user store but is never what the
+      // stop button meant. With no conversation id to match on, picking one would abort
+      // the schedule and leave the interactive turn the user actually stopped running.
+      if (activeJob.metadata?.scheduleId) {
+        continue;
+      }
       jobStreamId = activeJobId;
       job = activeJob;
       logger.debug(`[AgentStream] Found active job for user: ${jobStreamId}`);
@@ -338,17 +359,46 @@ router.post('/chat/abort', configMiddleware, async (req, res) => {
     // contentParts — stamping inside abortJob (not after) means the LIVE client
     // gets the question too, not just the saved message on reload.
     const abortedAskPayload = job.metadata?.pendingAction?.payload;
+    const scheduleId = job.metadata?.scheduleId;
     const abortResult = await GenerationJobManager.abortJob(jobStreamId, {
       transformAbortContent: (content) =>
         abortedAskPayload?.type === 'ask_user_question' && Array.isArray(content)
           ? attachAskUserQuestionArgs(content, abortedAskPayload.question)
           : content,
+      // Fence on the generation THIS handler observed: a replacement turn can reuse the
+      // conversationId between the lookup above and here, and must not receive the stop.
+      expectedCreatedAt: job.createdAt,
+      // Retain the terminal job until its outcome is durably recorded below — it is the
+      // reconciler's only evidence if that write fails.
+      preserveForReconcile: Boolean(scheduleId),
     });
+
     logger.debug(`[AgentStream] Job aborted successfully: ${jobStreamId}`, {
       abortResultSuccess: abortResult.success,
       abortResultUserMessageId: abortResult.jobData?.userMessage?.messageId,
       abortResultResponseMessageId: abortResult.jobData?.responseMessageId,
     });
+
+    // LOST THE FENCE to a REPLACEMENT: another turn claimed this conversationId between
+    // the lookup above and the abort. Everything below acts on the conversation as a
+    // whole — pruning the checkpoint would strip the replacement's resume state, and
+    // persisting `abortResult` content would write a partial for a generation that is
+    // still running. Refuse instead.
+    //
+    // Deliberately gated on a replacement actually being there. abortJob also reports
+    // `success: false, jobData: null` when the job simply VANISHED between the lookup
+    // and the abort — the benign race of pressing Stop as a generation completes. There
+    // is nothing to damage in that case, so it keeps its previous behaviour rather than
+    // turning a routine stop into an error.
+    if (!abortResult.success && abortResult.jobData == null) {
+      const liveJob = await GenerationJobManager.getJob(jobStreamId).catch(() => null);
+      if (liveJob != null && liveJob.createdAt !== job.createdAt) {
+        logger.debug(
+          `[AgentStream] Abort refused: generation was replaced before it landed: ${jobStreamId}`,
+        );
+        return res.status(409).json({ error: 'This generation was superseded', aborted: null });
+      }
+    }
 
     // HITL: prune the durable checkpoint of a run aborted while paused, so a new turn
     // in this conversation can't rehydrate the stale interrupt before the Mongo TTL
@@ -422,6 +472,35 @@ router.post('/chat/abort', configMiddleware, async (req, res) => {
       }
     }
 
+    // SETTLE LAST. Recording the outcome is what releases the capacity slot and drops
+    // the run out of the active set — which is exactly the signal the account-deletion
+    // drain waits on. Settling before the partial response is persisted let the drain
+    // observe zero active runs, proceed to destroy the user's data, and only then have
+    // this handler write a message back for the deleted account. Every write this route
+    // makes now happens before the run is declared settled.
+    //
+    // Only after WINNING the abort: losing the CAS means a concurrent completion or
+    // resume owns the run, and terminalizing it as `interrupted` would release its slot
+    // and reduce the real outcome's write to a no-op against an already-terminal row.
+    if (scheduleId && abortResult.success) {
+      const recorded = await recordScheduleOutcome({
+        scheduleId,
+        scheduledFor: job.metadata.scheduledFor,
+        status: 'interrupted',
+        conversationId: jobStreamId,
+      });
+      // Reconcile only scans ACTIVE runs, so once the run is terminal nothing else
+      // would ever reap the retained job.
+      if (recorded) {
+        await clearScheduledJob(jobStreamId, {
+          scheduleId,
+          scheduledFor: job.metadata.scheduledFor,
+        }).catch((err) =>
+          logger.error(`[AgentStream] Failed to clear reconciled job: ${jobStreamId}`, err),
+        );
+      }
+    }
+
     return res.json({
       success: true,
       aborted: jobStreamId,
@@ -477,14 +556,24 @@ router.post(
 router.use('/', v1);
 
 const chatRouter = express.Router();
+// Verify the scheduled-fire token identity as EARLY as possible — right after the
+// global auth middleware, before configMiddleware, the interactive limiters, and
+// the slower chat chain can outlast the short-lived fire token. Everything
+// downstream (limiter exemption, the controller) reads this captured flag instead
+// of re-verifying a token that may have expired in-flight, which would otherwise
+// throttle/limit a legitimate fire and record schedule errors toward auto-disable.
 chatRouter.use(configMiddleware);
 
+/** Applies `limiter` unless `isExempt` says this fire should skip it. */
+const unless = (isExempt, limiter) => (req, res, next) =>
+  isExempt(req) ? next() : limiter(req, res, next);
+
 if (isEnabled(LIMIT_MESSAGE_IP)) {
-  chatRouter.use(messageIpLimiter);
+  chatRouter.use(unless(exemptFromIpLimiter, messageIpLimiter));
 }
 
 if (isEnabled(LIMIT_MESSAGE_USER)) {
-  chatRouter.use(messageUserLimiter);
+  chatRouter.use(unless(exemptFromUserLimiter, messageUserLimiter));
 }
 
 chatRouter.use('/', chat);

@@ -24,6 +24,13 @@ const mockGenerationJobManager = {
 };
 
 const mockSaveMessage = jest.fn();
+const mockRecordScheduleOutcome = jest.fn(async () => true);
+const mockClearScheduledJob = jest.fn(async () => undefined);
+
+jest.mock('~/server/services/Schedules', () => ({
+  recordScheduleOutcome: (...args) => mockRecordScheduleOutcome(...args),
+  clearScheduledJob: (...args) => mockClearScheduledJob(...args),
+}));
 
 jest.mock('@librechat/data-schemas', () => ({
   ...jest.requireActual('@librechat/data-schemas'),
@@ -38,6 +45,9 @@ jest.mock('@librechat/api', () => ({
 
 jest.mock('~/models', () => ({
   saveMessage: (...args) => mockSaveMessage(...args),
+  // The schedules service validates its deps at construction; these suites load it
+  // transitively, so the mock must supply the account-deletion barrier probe.
+  isUserDeleting: jest.fn(async () => false),
 }));
 
 jest.mock('~/server/middleware', () => ({
@@ -79,6 +89,9 @@ describe('Agent Abort Endpoint', () => {
     mockGenerationJobManager.abortJob.mockReset();
     mockGenerationJobManager.getActiveJobIdsForUser.mockReset();
     mockSaveMessage.mockReset();
+    mockRecordScheduleOutcome.mockReset();
+    mockRecordScheduleOutcome.mockResolvedValue(true);
+    mockClearScheduledJob.mockReset();
   });
 
   describe('POST /chat/abort', () => {
@@ -480,6 +493,170 @@ describe('Agent Abort Endpoint', () => {
           error: 'Job not found',
           streamId: 'non-existent-job',
         });
+      });
+    });
+
+    describe('Generation fence', () => {
+      it('aborts the generation this handler observed, not whatever replaced it', async () => {
+        mockGenerationJobManager.getJob.mockResolvedValue({
+          metadata: { userId: 'test-user-123' },
+          createdAt: 1000,
+        });
+        mockGenerationJobManager.abortJob.mockResolvedValue({ success: true, content: [] });
+
+        await request(app).post('/api/agents/chat/abort').send({ conversationId: 'conv-1' });
+
+        // Without the fence, a replacement turn that reused this conversationId between
+        // the lookup and the abort receives the stop instead.
+        expect(mockGenerationJobManager.abortJob).toHaveBeenCalledWith(
+          'conv-1',
+          expect.objectContaining({ expectedCreatedAt: 1000 }),
+        );
+      });
+    });
+
+    describe('Replacement vs vanished job', () => {
+      /**
+       * Both cases surface as `success: false, jobData: null`, but they need opposite
+       * handling: a REPLACEMENT must not have its checkpoint pruned, while a job that
+       * merely vanished (Stop pressed as the generation completes) is a benign race the
+       * user should not see an error for.
+       */
+      it('refuses when a DIFFERENT generation now holds the conversation', async () => {
+        mockGenerationJobManager.getJob
+          .mockResolvedValueOnce({ metadata: { userId: 'test-user-123' }, createdAt: 1000 })
+          .mockResolvedValue({ metadata: { userId: 'test-user-123' }, createdAt: 2000 });
+        mockGenerationJobManager.abortJob.mockResolvedValue({
+          success: false,
+          jobData: null,
+          content: [],
+        });
+
+        const response = await request(app)
+          .post('/api/agents/chat/abort')
+          .send({ conversationId: 'conv-1' });
+
+        expect(response.status).toBe(409);
+        // Nothing downstream ran: no partial was written for the live replacement.
+        expect(mockSaveMessage).not.toHaveBeenCalled();
+      });
+
+      it('still succeeds when the job simply vanished mid-abort', async () => {
+        mockGenerationJobManager.getJob
+          .mockResolvedValueOnce({ metadata: { userId: 'test-user-123' }, createdAt: 1000 })
+          .mockResolvedValue(null);
+        mockGenerationJobManager.abortJob.mockResolvedValue({
+          success: false,
+          jobData: null,
+          content: [],
+        });
+
+        const response = await request(app)
+          .post('/api/agents/chat/abort')
+          .send({ conversationId: 'conv-1' });
+
+        // Nothing to damage, so pressing Stop as a turn finishes stays a quiet success.
+        expect(response.status).toBe(200);
+      });
+    });
+
+    describe('Scheduled runs', () => {
+      const scheduledJob = {
+        metadata: {
+          userId: 'test-user-123',
+          scheduleId: 'sched-1',
+          scheduledFor: '2026-07-26T12:00:00.000Z',
+        },
+        createdAt: 2000,
+      };
+
+      it('does not pick a background scheduled job for an id-less stop', async () => {
+        // The stop button fires with conversationId "new" before the real id exists.
+        mockGenerationJobManager.getJob.mockImplementation(async (id) =>
+          id === 'sched-conv' ? { ...scheduledJob, status: 'running' } : null,
+        );
+        mockGenerationJobManager.getActiveJobIdsForUser.mockResolvedValue(['sched-conv']);
+
+        const response = await request(app)
+          .post('/api/agents/chat/abort')
+          .send({ conversationId: 'new' });
+
+        expect(mockGenerationJobManager.abortJob).not.toHaveBeenCalled();
+        expect(response.status).toBe(404);
+      });
+
+      it('records the interruption only after winning the abort', async () => {
+        mockGenerationJobManager.getJob.mockResolvedValue(scheduledJob);
+        // Lost the CAS: a concurrent completion or resume owns this run now.
+        mockGenerationJobManager.abortJob.mockResolvedValue({ success: false, content: [] });
+
+        await request(app).post('/api/agents/chat/abort').send({ conversationId: 'sched-conv' });
+
+        // Terminalizing it as `interrupted` here would release the capacity slot and
+        // make the real outcome's write a no-op against an already-terminal row.
+        expect(mockRecordScheduleOutcome).not.toHaveBeenCalled();
+      });
+
+      it('records the interruption and clears the preserved job once the abort wins', async () => {
+        mockGenerationJobManager.getJob.mockResolvedValue(scheduledJob);
+        mockGenerationJobManager.abortJob.mockResolvedValue({ success: true, content: [] });
+        mockRecordScheduleOutcome.mockResolvedValue(true);
+
+        await request(app).post('/api/agents/chat/abort').send({ conversationId: 'sched-conv' });
+
+        expect(mockGenerationJobManager.abortJob).toHaveBeenCalledWith(
+          'sched-conv',
+          expect.objectContaining({ preserveForReconcile: true }),
+        );
+        expect(mockRecordScheduleOutcome).toHaveBeenCalledWith(
+          expect.objectContaining({ scheduleId: 'sched-1', status: 'interrupted' }),
+        );
+        // Reconcile only scans ACTIVE runs, so a preserved job whose run is now
+        // terminal has nothing left to settle it.
+        expect(mockClearScheduledJob).toHaveBeenCalledWith('sched-conv', {
+          scheduleId: 'sched-1',
+          scheduledFor: '2026-07-26T12:00:00.000Z',
+        });
+      });
+
+      /**
+       * Recording the outcome releases the capacity slot and drops the run out of the
+       * active set — the exact signal the account-deletion drain waits on. Settling
+       * before the partial response is persisted lets the drain observe zero active
+       * runs, destroy the user's data, and only then have this handler write a message
+       * back for a deleted account.
+       */
+      it('settles the run only after the partial response is persisted', async () => {
+        mockGenerationJobManager.getJob.mockResolvedValue(scheduledJob);
+        mockGenerationJobManager.abortJob.mockResolvedValue({
+          success: true,
+          content: [{ type: 'text', text: 'partial' }],
+          text: 'partial',
+          jobData: {
+            userMessage: { messageId: 'umsg-1' },
+            responseMessageId: 'resp-1',
+            conversationId: 'sched-conv',
+          },
+        });
+
+        await request(app).post('/api/agents/chat/abort').send({ conversationId: 'sched-conv' });
+
+        expect(mockSaveMessage).toHaveBeenCalled();
+        expect(mockRecordScheduleOutcome).toHaveBeenCalled();
+        expect(mockSaveMessage.mock.invocationCallOrder[0]).toBeLessThan(
+          mockRecordScheduleOutcome.mock.invocationCallOrder[0],
+        );
+      });
+
+      it('keeps the preserved job when the outcome write exhausted its retries', async () => {
+        mockGenerationJobManager.getJob.mockResolvedValue(scheduledJob);
+        mockGenerationJobManager.abortJob.mockResolvedValue({ success: true, content: [] });
+        mockRecordScheduleOutcome.mockResolvedValue(false);
+
+        await request(app).post('/api/agents/chat/abort').send({ conversationId: 'sched-conv' });
+
+        // The retained job is the reconciler's only evidence the run stopped.
+        expect(mockClearScheduledJob).not.toHaveBeenCalled();
       });
     });
   });

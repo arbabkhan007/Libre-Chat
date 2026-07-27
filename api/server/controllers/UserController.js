@@ -24,6 +24,8 @@ const { verifyEmail, resendVerificationEmail } = require('~/server/services/Auth
 const { getMCPManager, getFlowStateManager, getMCPServersRegistry } = require('~/config');
 const { invalidateCachedTools } = require('~/server/services/Config/getCachedTools');
 const { processDeleteRequest } = require('~/server/services/Files/process');
+const { quiesceUserSchedules } = require('~/server/services/Schedules');
+const { markUserDeleting } = require('~/models');
 const { getAppConfig } = require('~/server/services/Config');
 const { getLogStores } = require('~/cache');
 const db = require('~/models');
@@ -343,6 +345,58 @@ const deleteUserController = async (req, res) => {
       }
     }
 
+    // Quiesce scheduled chats FIRST: mark all the user's schedules non-claimable
+    // (so the engine can't fire a new occurrence mid-cascade) and abort any
+    // in-flight loopback runs, so a scheduled generation can't persist messages
+    // after the messages/conversations below are deleted. Best-effort — a failure
+    // here must not block account deletion (deleteSchedulesByUser still erases rows).
+    // BARRIER FIRST, before anything slow. Quiescing takes time, and the whole drain
+    // window has to already be refusing new work: a one-shot disable scan cannot close
+    // the create race (a schedule created after the scan simply is not in it), so every
+    // scheduling admission consults this durable user-level flag instead. Raising it
+    // also invalidates the auth user-doc cache, without which the barrier would only be
+    // as strong as the shortest cache TTL.
+    let barrierRaised = true;
+    try {
+      await markUserDeleting(user.id);
+    } catch (error) {
+      barrierRaised = false;
+      logger.error('[deleteUserController] Failed to raise the deletion barrier', error);
+    }
+    if (!barrierRaised) {
+      // FAIL CLOSED. Without the barrier we cannot promise that admission is refused for
+      // the rest of the cascade, so destroying now could let concurrently-created work
+      // outlive the account. Refuse rather than proceed on an unenforced guarantee.
+      return res.status(503).json({
+        message: 'Could not start account deletion. Please retry.',
+      });
+    }
+
+    const quiesced = await quiesceUserSchedules(user.id).catch((error) => {
+      logger.error('[deleteUserController] Failed to quiesce scheduled chats', error);
+      return false;
+    });
+    if (!quiesced) {
+      // DEFER rather than destroy on an unconfirmed drain. A scheduled generation that
+      // could not be confirmed settled may still persist messages, and deleting now
+      // would let it resurrect data for a deleted account. The barrier is durable and
+      // stays up, so nothing new accumulates; `getUsersPendingDeletion` makes this a
+      // resumable work list for a later pass to finish.
+      logger.warn(
+        `[deleteUserController] Deferring destructive deletion for ${user.id}: scheduled runs ` +
+          'did not confirm settlement. The deletion barrier remains in place.',
+      );
+      // MUST be non-2xx: the client's delete mutation treats any 2xx as success and
+      // calls logout(), so a 202 would log the user out believing the account was gone
+      // when it was only deferred. 503 + Retry-After tells the client to try again.
+      res.set('Retry-After', '30');
+      return res.status(503).json({
+        message:
+          'Account deletion could not finish because scheduled work is still settling. ' +
+          'Please try again shortly.',
+      });
+    }
+
     await db.deleteMessages({ user: user.id });
     await db.deleteAllUserSessions({ userId: user.id });
     await db.deleteTransactions({ user: user.id });
@@ -368,6 +422,10 @@ const deleteUserController = async (req, res) => {
       logger.error('[deleteUserController] Error deleting user convos, likely no convos', error);
     }
     await deleteUserPluginAuth(user.id, null, true);
+    // BEFORE the irreversible user delete: if this throws afterwards the user document
+    // is already gone, so they can no longer authenticate to retry the cascade and their
+    // schedule prompts (which have no TTL) would persist indefinitely.
+    await db.deleteSchedulesByUser(user.id);
     await db.deleteUserById(user.id);
     await deleteAllSharedLinksWithCleanup(user.id);
     await deleteUserFiles(req);

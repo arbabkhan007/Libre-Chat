@@ -43,6 +43,19 @@ export interface SerializableJobData {
   /** Response message ID for reconnection */
   responseMessageId?: string;
 
+  /** Schedule bookkeeping for a scheduled fire, so a HITL resume can record its outcome. */
+  scheduleId?: string;
+  scheduledFor?: string;
+  /** '1' when this fire was an explicit Run Now. A paused approval can be answered
+   *  long after the fire, so the resume needs the original classification to apply the
+   *  same admission rules the fire boundary did — an AUTOMATIC occurrence must not
+   *  resume onto a schedule that has since been auto-disabled. */
+  scheduleManual?: string;
+  /** The owner-config generation this fire was claimed under, so a resume can apply
+   *  the same revision fence the fire boundary did. Serialized as a string like every
+   *  other Redis hash field. */
+  scheduleConfigRevision?: string;
+
   /**
    * Deferred-tool names discovered (via `tool_search`) before a HITL pause, captured
    * so a resume can replay them into `createRun` — the rebuilt graph uses `messages: []`
@@ -140,6 +153,13 @@ export type JobMetadataPatch = Partial<
     | 'isTemporary'
     | 'promptTokens'
     | 'discoveredTools'
+    // Scheduled-fire identity. A run is attributed to its schedule through these, so
+    // omitting them here would let `updateMetadata({ scheduleId, scheduledFor })`
+    // compile and resolve while writing nothing (the call sites are untyped JS).
+    | 'scheduleId'
+    | 'scheduledFor'
+    | 'scheduleManual'
+    | 'scheduleConfigRevision'
   >
 >;
 

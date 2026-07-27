@@ -788,6 +788,13 @@ export class RedisJobStore implements IJobStore {
 
     const terminal =
       updates.status != null && ['complete', 'error', 'aborted'].includes(updates.status);
+    // A terminal write WITHOUT `completedAt` is the preserveForReconcile signal: the job
+    // is being RETAINED as the only evidence a scheduled run finished, because its inline
+    // outcome write exhausted its Mongo retries. Reaping it on the short completed TTL
+    // would destroy that evidence well before the reconciler's minimum run age, leaving
+    // the ScheduleRun `started` until the 30-minute orphan cutoff reports a success as
+    // interrupted. Hold it on the running TTL instead.
+    const preserveTerminal = terminal && updates.completedAt == null;
     const observedJob = terminal ? await this.getJob(streamId) : null;
     const fields = Object.entries(serialized).flat();
     const updated = await this.redis.eval(
@@ -799,7 +806,7 @@ export class RedisJobStore implements IJobStore {
       KEYS.steers(streamId),
       expectedCreatedAt != null ? String(expectedCreatedAt) : '',
       terminal ? '1' : '0',
-      String(this.ttl.completed),
+      String(preserveTerminal ? this.ttl.running : this.ttl.completed),
       String(this.ttl.chunksAfterComplete),
       String(this.ttl.runStepsAfterComplete),
       ...fields,
@@ -1016,7 +1023,11 @@ export class RedisJobStore implements IJobStore {
     const clearFields = (clear ?? []).map(String);
 
     const terminal = this.statusSetKey(to) === null;
-    let ttl = terminal ? this.ttl.completed : this.ttl.running;
+    // A terminal transition WITHOUT `completedAt` is the preserveForReconcile signal —
+    // see updateJob. Retained evidence has to outlive the short completed TTL or the
+    // reconciler finds nothing and reports a finished scheduled run as interrupted.
+    const preserveTerminal = terminal && patch?.completedAt == null;
+    let ttl = terminal && !preserveTerminal ? this.ttl.completed : this.ttl.running;
     if (to === 'requires_action') {
       // A paused job must outlive its approval window, even when that window is
       // longer than the running TTL — otherwise Redis evicts it before a
@@ -1303,7 +1314,11 @@ export class RedisJobStore implements IJobStore {
               clear: ['pendingAction', 'pendingActionId'],
               patch: {
                 error: 'Approval expired before a decision was made',
-                completedAt: Date.now(),
+                // A SCHEDULED fire omits completedAt so the aborted job is preserved for
+                // the schedules reconciler, which settles the requires_action run
+                // promptly and deletes the job afterward. Reaping it on the completed TTL
+                // instead would leave that run waiting out the 25-hour abandonment window.
+                ...(job.scheduleId ? {} : { completedAt: Date.now() }),
               },
               // Scope the CAS to the action we observed as stale: if the user resolved it
               // and the run re-paused on a fresh action between the read and here, the
@@ -2219,6 +2234,13 @@ export class RedisJobStore implements IJobStore {
       pendingAction: this.parsePendingAction(data.pendingAction),
       pendingActionId: data.pendingActionId || undefined,
       lastActiveAt: data.lastActiveAt ? parseInt(data.lastActiveAt, 10) : undefined,
+      // The fence every scheduled-run consumer keys off (reconcile identity matching,
+      // clearReconciledJob, abortScheduledJob, the abort route's preserve decision).
+      // Dropping it here makes a live run read as gone and the orphan sweep interrupts it.
+      scheduleId: data.scheduleId || undefined,
+      scheduledFor: data.scheduledFor || undefined,
+      scheduleManual: data.scheduleManual || undefined,
+      scheduleConfigRevision: data.scheduleConfigRevision || undefined,
     };
   }
 

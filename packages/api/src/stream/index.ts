@@ -26,6 +26,7 @@ export {
 export { SteeringLifecycle, toPendingSteer } from './SteeringLifecycle';
 
 export { createStreamServices } from './createStreamServices';
+export { configureGenerationStreams } from './startup';
 export type { StreamServicesConfig, StreamServices } from './createStreamServices';
 export { filterPersistableAbortContent, hasPersistableAbortContent } from './abortContent';
 
