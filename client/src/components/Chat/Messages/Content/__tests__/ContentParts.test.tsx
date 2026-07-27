@@ -59,6 +59,11 @@ jest.mock('../ParallelContent', () => ({
   ParallelContentRenderer: () => <div data-testid="parallel-renderer" />,
 }));
 
+jest.mock('../Parts/PendingSteers', () => ({
+  __esModule: true,
+  default: () => <div data-testid="pending-steers" />,
+}));
+
 import ContentParts from '../ContentParts';
 
 const baseProps = {
@@ -137,5 +142,26 @@ describe('ContentParts — interim skill cards', () => {
     expect(skillCard).toBeTruthy();
     expect(textPart).toBeTruthy();
     expect(skillCard.compareDocumentPosition(textPart)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+});
+
+/* The pending block belongs to the reply being written: shown under every
+   message, or after the run has ended, it reads as unsent words piling up. */
+describe('ContentParts — pending steers', () => {
+  const withGate = (over: Partial<typeof baseProps> & { conversationId?: string }) =>
+    render(<ContentParts {...baseProps} {...over} />);
+
+  it('shows them on the last message while a run is live', () => {
+    withGate({ isLast: true, isSubmitting: true, conversationId: 'convo-1' });
+    expect(screen.getByTestId('pending-steers')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['an earlier message', { isLast: false, isSubmitting: true, conversationId: 'convo-1' }],
+    ['a finished run', { isLast: true, isSubmitting: false, conversationId: 'convo-1' }],
+    ['no conversation yet', { isLast: true, isSubmitting: true, conversationId: undefined }],
+  ])('shows nothing for %s', (_label, over) => {
+    withGate(over);
+    expect(screen.queryByTestId('pending-steers')).not.toBeInTheDocument();
   });
 });
