@@ -1,0 +1,17 @@
+{
+  "worktree": {
+    "setup": "npm install --registry=https://registry.npmjs.org/ && npm run build:packages",
+    "teardown": "npm run backend:stop"
+  },
+  "metadataGeneration": {
+    "branchName": {
+      "instructions": "Prefix branches with the change type and a slash — `feat/`, `fix/`, `refactor/`, `docs/`, `style/`, or `i18n/` — followed by a short kebab-case description (e.g. `feat/agent-local-timezone`, `fix/mcp-image-auto-collapse`). Use a feature area instead of a type when grouping related work (`admin/retention-mode`, `redesign/agent-api-keys`), and lead with the issue number when one exists (`feature/5199-message-timestamps`)."
+    },
+    "commitMessage": {
+      "instructions": "Use gitmoji + Conventional Commits: a leading emoji, the type with an optional scope, then a Title Case summary `🔑 feat: Agent API Keys management UI` or `🌐 feat(WebSearch): Modernize API Key Dialog UI`. Types: feat, fix, refactor, docs, style, i18n. Keep the subject in Title Case; the merge bot appends `(#PR)`. No em-dashesh"
+    },
+    "pullRequest": {
+      "instructions": "Open with a one-paragraph `## Summary` (add `Closes #N` when it resolves an issue), then a `## Change Type` checklist (New feature / Bug fix / Refactor / Translation update), a `## Testing` section listing the commands run plus manual verification in light and dark mode, a `### Test Configuration` note (Node 24, MongoDB), and a final `## Checklist`. Attach before/after screenshots for UI changes. Base every PR on `dev`. No AI souding descriptions/text"
+    }
+  }
+}

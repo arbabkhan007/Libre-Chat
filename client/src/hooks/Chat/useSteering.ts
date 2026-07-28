@@ -4,6 +4,7 @@ import { useToastContext } from '@librechat/client';
 import { useRecoilValue, useSetRecoilState, useRecoilCallback } from 'recoil';
 import { Constants, ContentTypes, isAssistantsEndpoint } from 'librechat-data-provider';
 import type { TMessage, TConversation, TMessageContentParts } from 'librechat-data-provider';
+import type { CallbackInterface } from 'recoil';
 import type { RunEnd, PendingSteer, QueuedMessage } from '~/store/families';
 import type { ExtendedFile, FileSetter } from '~/common';
 import {
@@ -29,16 +30,63 @@ export interface QueuedMessageContext {
 /** Server-side cap on a usage touch (mirrors `FILES_USAGE_MAX_IDS`). */
 const QUEUE_USAGE_MAX_FILES = 10;
 
-type SteerErrorCode =
+export type SteerErrorCode =
   | 'NO_ACTIVE_RUN'
   | 'RUN_PAUSED'
   | 'STEER_QUEUE_FULL'
   | 'STEER_UNSUPPORTED'
   | string;
 
-function getSteerErrorCode(error: unknown): SteerErrorCode | undefined {
+export function getSteerErrorCode(error: unknown): SteerErrorCode | undefined {
   const response = (error as { response?: { data?: { code?: string } } } | undefined)?.response;
   return response?.data?.code;
+}
+
+/**
+ * Resolves a steer's 202 ACK against the applied-id set and the run's live
+ * state: on the common path the local chip is swapped for its server-assigned
+ * id (still `pending`, awaiting `on_steer_applied`). If an `on_steer_applied`
+ * event already beat the ACK, or the run itself ended before the ACK landed,
+ * no later SSE event will ever resolve a `pending` chip — so the words are
+ * routed straight into the queue instead of stranding one.
+ *
+ * Exported so an ACK originating OUTSIDE the composer (`useSteerRecovery`'s
+ * retry, for a steer that already failed once) resolves identically instead
+ * of approximating this logic.
+ */
+export function resolveAcknowledgedSteer(
+  { snapshot, set }: Pick<CallbackInterface, 'snapshot' | 'set'>,
+  conversationId: string,
+  localId: string,
+  steer: PendingSteer,
+  runOver: boolean,
+): void {
+  const applied = snapshot.getLoadable(store.appliedSteerIdsByConvoId(conversationId)).getValue();
+  const alreadyApplied = applied.includes(steer.steerId);
+  set(store.pendingSteersByConvoId(conversationId), (prev) => {
+    const next = prev.filter((item) => item.steerId !== localId);
+    // Upsert: an SSE reconnect may have reseeded the chip under the server id
+    // already — appending again would duplicate it.
+    const alreadySeeded = next.some((item) => item.steerId === steer.steerId);
+    return alreadyApplied || runOver || alreadySeeded ? next : [...next, steer];
+  });
+  if (alreadyApplied || !runOver) {
+    return;
+  }
+  set(store.queuedMessagesByConvoId(conversationId), (prev) =>
+    prev.some((queued) => queued.id === steer.steerId)
+      ? prev
+      : [
+          ...prev,
+          {
+            id: steer.steerId,
+            text: steer.text,
+            createdAt: steer.createdAt,
+            ...(steer.files && steer.files.length > 0 && { files: steer.files }),
+            ...carriedSteerContext(steer),
+          },
+        ],
+  );
 }
 
 /** True when the latest assistant message carries an unresolved tool approval —
@@ -218,36 +266,9 @@ export default function useSteering({
    * no later event will ever resolve a `pending` chip for a finished run.
    */
   const acknowledgeSteer = useRecoilCallback(
-    ({ snapshot, set }) =>
-      (convoId: string, localId: string, steer: PendingSteer) => {
-        const applied = snapshot.getLoadable(store.appliedSteerIdsByConvoId(convoId)).getValue();
-        const alreadyApplied = applied.includes(steer.steerId);
-        const runOver = !isSubmittingRef.current;
-        set(store.pendingSteersByConvoId(convoId), (prev) => {
-          const next = prev.filter((item) => item.steerId !== localId);
-          // Upsert: an SSE reconnect may have reseeded the chip under the
-          // server id already — appending again would duplicate it.
-          const alreadySeeded = next.some((item) => item.steerId === steer.steerId);
-          return alreadyApplied || runOver || alreadySeeded ? next : [...next, steer];
-        });
-        if (alreadyApplied || !runOver) {
-          return;
-        }
-        set(store.queuedMessagesByConvoId(convoId), (prev) =>
-          prev.some((queued) => queued.id === steer.steerId)
-            ? prev
-            : [
-                ...prev,
-                {
-                  id: steer.steerId,
-                  text: steer.text,
-                  createdAt: steer.createdAt,
-                  ...(steer.files && steer.files.length > 0 && { files: steer.files }),
-                  ...carriedSteerContext(steer),
-                },
-              ],
-        );
-      },
+    (cbInterface) => (convoId: string, localId: string, steer: PendingSteer) => {
+      resolveAcknowledgedSteer(cbInterface, convoId, localId, steer, !isSubmittingRef.current);
+    },
     [],
   );
 
@@ -381,6 +402,60 @@ export default function useSteering({
         set(store.queuedMessagesByConvoId(queueKey), (prev) =>
           prev.filter((item) => item.id !== id),
         );
+      },
+    [queueKey],
+  );
+
+  /**
+   * Moves a queued message to another place in the queue. The drain always
+   * takes the head, so the order of this list is the order the messages will be
+   * sent in: reordering it is the only way to change which one goes next
+   * without sending or deleting anything.
+   *
+   * Addressed by id rather than by the index the caller is holding, which a
+   * drain can invalidate between the drag starting and the drop landing.
+   */
+  const reorderQueued = useRecoilCallback(
+    ({ set }) =>
+      (id: string, targetIndex: number) => {
+        set(store.queuedMessagesByConvoId(queueKey), (prev) => {
+          const from = prev.findIndex((item) => item.id === id);
+          const to = Math.min(Math.max(targetIndex, 0), prev.length - 1);
+          if (from === -1 || from === to) {
+            return prev;
+          }
+          const next = prev.slice();
+          const [moved] = next.splice(from, 1);
+          next.splice(to, 0, moved);
+          return next;
+        });
+      },
+    [queueKey],
+  );
+
+  /**
+   * Puts the queue back in a remembered order, for a drag the user abandoned.
+   * Ids that have since drained are skipped rather than resurrected, and
+   * anything queued mid-drag keeps its place at the back.
+   */
+  const restoreQueuedOrder = useRecoilCallback(
+    ({ set }) =>
+      (ids: readonly string[]) => {
+        set(store.queuedMessagesByConvoId(queueKey), (prev) => {
+          const byId = new Map(prev.map((item) => [item.id, item]));
+          const restored: QueuedMessage[] = [];
+          for (const id of ids) {
+            const item = byId.get(id);
+            if (item != null) {
+              restored.push(item);
+              byId.delete(id);
+            }
+          }
+          if (restored.length === 0) {
+            return prev;
+          }
+          return [...restored, ...byId.values()];
+        });
       },
     [queueKey],
   );
@@ -672,7 +747,13 @@ export default function useSteering({
    *  restore context so a degraded steer requeues/sends with them intact. */
   const sendQueuedNow = useCallback(
     (item: QueuedMessage) => {
-      const taken = takeQueued(item.id) ?? item;
+      /* No fallback to the captured item: the only way it is missing is that
+         something else already took it — the run-end drain, moments before this
+         click landed — and re-sending it would send the same words twice. */
+      const taken = takeQueued(item.id);
+      if (taken == null) {
+        return;
+      }
       if (duringRunActive && canSteer) {
         submitSteer(taken.text, taken.files, {
           quotes: taken.quotes,
@@ -769,12 +850,10 @@ export default function useSteering({
       steerFromComposer,
       queueFromComposer,
       submitSteer,
-      retrySteer,
-      removeSteer,
-      convertSteerToQueue,
-      queueReclaimedSteer,
       enqueue,
       removeQueued,
+      reorderQueued,
+      restoreQueuedOrder,
       sendQueuedNow,
       interruptAndSend,
     }),
@@ -791,12 +870,10 @@ export default function useSteering({
       steerFromComposer,
       queueFromComposer,
       submitSteer,
-      retrySteer,
-      removeSteer,
-      convertSteerToQueue,
-      queueReclaimedSteer,
       enqueue,
       removeQueued,
+      reorderQueued,
+      restoreQueuedOrder,
       sendQueuedNow,
       interruptAndSend,
     ],
