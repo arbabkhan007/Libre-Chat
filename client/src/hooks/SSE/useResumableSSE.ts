@@ -57,6 +57,13 @@ import useEventHandlers, { buildCreatedInitialResponse } from './useEventHandler
 import useSteerConvert from '~/hooks/Chat/useSteerConvert';
 import { useAuthContext } from '~/hooks/AuthContext';
 import useUsageHandler from './useUsageHandler';
+import {
+  clearDisconnectedRunRecovery,
+  clearTerminalEventSeen,
+  getDisconnectedRunRecovery,
+  markTerminalEventSeen,
+  setDisconnectedRunRecovery,
+} from './resumableRecovery';
 import store from '~/store';
 
 type ChatHelpers = Pick<
@@ -294,6 +301,13 @@ const replaceNewConversationUrl = (conversationId: string) => {
     `/c/${conversationId}${window.location.search}`,
   );
 };
+
+const getRunRecoveryIdentity = (submission: TSubmission) => ({
+  ...(submission.userMessage?.messageId && { userMessageId: submission.userMessage.messageId }),
+  ...(submission.initialResponse?.messageId && {
+    responseMessageId: submission.initialResponse.messageId,
+  }),
+});
 
 const shouldHydrateMessage = (message: TMessage) =>
   !hasConcreteConversationId(message.conversationId);
@@ -829,6 +843,9 @@ export default function useResumableSSE(
             );
             try {
               finalHandler(data, currentSubmission as EventSubmission);
+              // Mark only after the final cache write succeeds. If finalHandler
+              // throws, active-job polling must still reconcile from the DB.
+              markTerminalEventSeen(queryClient, currentStreamId);
               finalizeUsage(data, { ...currentSubmission, userMessage });
             } catch (error) {
               logger.error('ResumableSSE', 'Error in finalHandler:', error);
@@ -892,6 +909,13 @@ export default function useResumableSSE(
               userMessage,
               initialResponse: createdInitialResponse,
             };
+            if (optimisticStreamIdsRef.current.has(currentStreamId)) {
+              setDisconnectedRunRecovery(queryClient, currentStreamId, {
+                startedAsNewConvo: true,
+                created: true,
+                ...getRunRecoveryIdentity(currentSubmission),
+              });
+            }
             submissionRef.current = currentSubmission;
             createdHandler(data, currentSubmission as EventSubmission);
             replayPreCreatedStepEvents();
@@ -1232,6 +1256,15 @@ export default function useResumableSSE(
           const convoId = currentSubmission.conversation?.conversationId;
           logger.log('ResumableSSE', 'Stream 404, invalidating messages for:', convoId);
           sse.close();
+          const existingRecovery = getDisconnectedRunRecovery(queryClient, currentStreamId);
+          setDisconnectedRunRecovery(queryClient, currentStreamId, {
+            startedAsNewConvo:
+              existingRecovery?.startedAsNewConvo ??
+              optimisticStreamIdsRef.current.has(currentStreamId),
+            created: existingRecovery?.created ?? createdStreamIdsRef.current.has(currentStreamId),
+            ...getRunRecoveryIdentity(currentSubmission),
+            terminalOutcome: 'aborted',
+          });
           removeActiveJob(currentStreamId);
           /** Terminal: drop any in-flight live estimate so the gauge doesn't
            *  keep counting stale streamed output after the stream ends */
@@ -1370,6 +1403,9 @@ export default function useResumableSSE(
               submission: currentSubmission as EventSubmission,
             });
           }
+          // Suppress polling recovery only after the terminal error has been
+          // written. If errorHandler throws, recovery must remain eligible.
+          markTerminalEventSeen(queryClient, currentStreamId);
 
           setIsSubmitting(false);
           setShowStopButton(false);
@@ -1425,28 +1461,17 @@ export default function useResumableSSE(
           sse.close();
           flushPendingDeltas();
           errorHandler({ data: undefined, submission: currentSubmission as EventSubmission });
-          /** Terminal: clear the in-flight live estimate like the other
-           *  stop-reconnecting paths so the gauge doesn't show stale tokens */
+          /** This subscriber is giving up while the server job may still be
+           *  running. Clear only connection-local UI state; the active-jobs
+           *  poll remains authoritative for terminal recovery. */
           resetLive({ ...currentSubmission, userMessage });
-          // Optimistically remove from active jobs on max retries
-          removeActiveJob(currentStreamId);
-          if (
-            !createdStreamIdsRef.current.has(currentStreamId) &&
-            optimisticStreamIdsRef.current.has(currentStreamId)
-          ) {
-            removeConvoFromAllQueries(queryClient, currentStreamId);
-          }
+          setDisconnectedRunRecovery(queryClient, currentStreamId, {
+            startedAsNewConvo: optimisticStreamIdsRef.current.has(currentStreamId),
+            created: createdStreamIdsRef.current.has(currentStreamId),
+            ...getRunRecoveryIdentity(currentSubmission),
+          });
           setIsSubmitting(false);
           setShowStopButton(false);
-          convertLocalSteersToQueued(
-            currentSubmission.conversation?.conversationId ?? currentStreamId,
-            { claimParked: true },
-          );
-          setRunEnd({
-            conversationId: currentSubmission.conversation?.conversationId ?? currentStreamId,
-            outcome: 'error',
-            endedAt: Date.now(),
-          });
           setStreamId(null);
           optimisticStreamIdsRef.current.delete(currentStreamId);
           createdStreamIdsRef.current.delete(currentStreamId);
@@ -1696,6 +1721,9 @@ export default function useResumableSSE(
         }
         // Resume: just subscribe to existing stream, don't start new generation
         logger.log('ResumableSSE', 'Resuming existing stream:', resumeStreamId);
+        // A terminal marker can outlive the observer that was meant to consume
+        // it. A confirmed active stream always belongs to a later/live run.
+        clearTerminalEventSeen(queryClient, resumeStreamId);
         setStreamId(resumeStreamId);
         // Optimistically add to active jobs (in case it's not already there)
         addActiveJob(resumeStreamId);
@@ -1709,6 +1737,12 @@ export default function useResumableSSE(
         }
         if (startResult) {
           const { streamId: newStreamId, resumed } = startResult;
+          // Terminal markers are conversation-scoped, so never carry one into
+          // a confirmed active run, including a deduplicated resumed start.
+          clearTerminalEventSeen(queryClient, newStreamId);
+          if (!resumed) {
+            clearDisconnectedRunRecovery(queryClient, newStreamId);
+          }
           setStreamId(newStreamId);
           // Optimistically add to active jobs
           addActiveJob(newStreamId);
@@ -1721,6 +1755,14 @@ export default function useResumableSSE(
           }
           if (isInitialNewConversation(submission)) {
             optimisticStreamIdsRef.current.add(newStreamId);
+            const existingRecovery = resumed
+              ? getDisconnectedRunRecovery(queryClient, newStreamId)
+              : undefined;
+            setDisconnectedRunRecovery(queryClient, newStreamId, {
+              startedAsNewConvo: true,
+              created: existingRecovery?.created === true,
+              ...getRunRecoveryIdentity(submission),
+            });
             replaceNewConversationUrl(newStreamId);
           }
           const streamSubmission = addOptimisticConversation(newStreamId, submission);
